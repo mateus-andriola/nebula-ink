@@ -252,7 +252,29 @@ Altera o caderno e/ou página ativa em ambos os dispositivos ou cria nova págin
 
 ---
 
-### 3.9 `operation.ack` (Servidor $\rightarrow$ Cliente)
+### 3.9 `viewport.update` (Cliente $\rightarrow$ Servidor)
+
+Mensagem efêmera usada no modo **Reflexo do celular**. Informa se a janela espelhada está ativa e envia a transformação da área de desenho do celular. Não altera nem persiste geometria de traços.
+
+```json
+{
+  "type": "viewport.update",
+  "timestamp": 1760985011000,
+  "payload": {
+    "pageId": "page_default_1",
+    "active": true,
+    "scale": 1.08,
+    "panX": 0,
+    "panY": 0,
+    "viewWidth": 412,
+    "viewHeight": 760
+  }
+}
+```
+
+O servidor encaminha o estado como `viewport.updated` aos clientes Desktop e o mantém em memória enquanto o modo estiver ativo. O traço continua usando o contrato `Stroke` atual.
+
+### 3.10 `operation.ack` (Servidor $\rightarrow$ Cliente)
 
 Confirma que a operação identificada por `operationId` foi validada e **persistida de forma durável em SQLite** (transação concluída com `COMMIT`).
 
@@ -272,7 +294,7 @@ Confirma que a operação identificada por `operationId` foi validada e **persis
 
 ---
 
-### 3.10 `session.error` (Servidor $\rightarrow$ Cliente)
+### 3.11 `session.error` (Servidor $\rightarrow$ Cliente)
 
 Comunica erros de protocolo, falha de autenticação, mensagem inválida ou referência inexistente.
 

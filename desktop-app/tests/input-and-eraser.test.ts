@@ -8,9 +8,12 @@ import {
   type ViewportTransform,
   classifyPointerRole,
   createDefaultViewport,
+  hasUniformPressure,
   logicalToScreen,
   screenToLogical,
+  simplifyStrokePoints,
 } from '../../protocol/src/index.ts';
+import { Canvas2DRenderer } from '../src/renderer/Canvas2DRenderer.ts';
 
 describe('Unidade & Instrumentação: Roteamento MotionEvent, S Pen, Dedo, Rejeição de Palma e Borracha por Traço Inteiro', () => {
   it('1. Diferencia explicitamente stylus, eraser, botão físico da S Pen e finger antes do processamento', () => {
@@ -425,5 +428,91 @@ describe('Unidade & Instrumentação: Roteamento MotionEvent, S Pen, Dedo, Rejei
     assert.equal(controller.getViewport().scale, 2.0);
     // A geometria original do traço permanece 100% inalterada
     assert.equal(JSON.stringify(spatialIndex.getAllStrokes()[0]!.points), originalPointsJson);
+  });
+
+  it('6. Otimização de grande volume: simplifyStrokePoints, queryViewport (Frustum Culling) e Canvas2DRenderer com 2.000 traços', () => {
+    // 6.1 Simplificação de amostras redundantes de 240Hz preservando cantos e pressão
+    const denseCollinear = Array.from({ length: 120 }, (_, i) => ({
+      x: i * 2,
+      y: 100,
+      pressure: 0.5,
+      t: i * 4,
+    }));
+    const simplified = simplifyStrokePoints(denseCollinear);
+    assert.ok(simplified.length < 15, `Esperava < 15 pontos após simplificação, obteve ${simplified.length}`);
+    assert.equal(simplified[0]!.x, 0);
+    assert.equal(simplified[simplified.length - 1]!.x, 238);
+    assert.equal(hasUniformPressure(denseCollinear), true);
+
+    // 6.2 Frustum Culling via SpatialGridIndex.queryViewport com 2.000 traços espalhados
+    const index = new SpatialGridIndex();
+    const strokes: Stroke[] = [];
+    for (let i = 0; i < 2000; i++) {
+      const col = i % 40;
+      const row = Math.floor(i / 40);
+      const baseX = col * 100;
+      const baseY = row * 100;
+      const s: Stroke = {
+        id: `stk_bulk_${i}`,
+        notebookId: 'nb_1',
+        pageId: 'page_1',
+        color: '#111827',
+        baseWidth: 3.5,
+        toolType: 'pen',
+        points: [
+          { x: baseX, y: baseY, pressure: 0.5, t: 0 },
+          { x: baseX + 40, y: baseY + 40, pressure: 0.5, t: 10 },
+        ],
+        createdAt: 1000 + i,
+      };
+      index.insert(s);
+      strokes.push(s);
+    }
+
+    // Consultar apenas uma janela visível (0..350 x 0..350 -> 4x4 células de 100px = 16 traços)
+    const visibleInViewport = index.queryViewport(0, 0, 350, 350);
+    assert.equal(visibleInViewport.length, 16);
+
+    // 6.3 Verificar Frustum Culling no Canvas2DRenderer
+    let strokeCalls = 0;
+    const mockCtx = {
+      clearRect: () => {},
+      fillRect: () => {},
+      strokeRect: () => {},
+      save: () => {},
+      restore: () => {},
+      translate: () => {},
+      scale: () => {},
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      arc: () => {},
+      fill: () => {},
+      stroke: () => {
+        strokeCalls += 1;
+      },
+      drawImage: () => {},
+    } as unknown as CanvasRenderingContext2D;
+
+    const mockCanvas = {
+      width: 350,
+      height: 350,
+      getContext: () => mockCtx,
+    } as unknown as HTMLCanvasElement;
+
+    const renderer = new Canvas2DRenderer();
+    renderer.render({
+      canvas: mockCanvas,
+      committedStrokes: strokes,
+      provisionalStrokes: new Map(),
+      grid: { enabled: false, spacing: 25, color: '#94A3B8', opacity: 0.45 },
+      backgroundColor: '#0F172A',
+      viewport: { scale: 1, panX: 0, panY: 0, minScale: 0.25, maxScale: 10 },
+      transparent: true,
+    });
+
+    // Apenas os 16 traços visíveis na janela 350x350 devem ser renderizados (1984 descartados por Frustum Culling)
+    assert.equal(renderer.lastVisibleStrokeCount, 16);
+    assert.equal(strokeCalls, 16);
   });
 });

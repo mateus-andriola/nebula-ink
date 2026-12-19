@@ -1,7 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { isTauri, invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
-import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import {
   type ActiveUiTool,
   DEFAULT_GRID_SETTINGS,
@@ -36,74 +33,12 @@ const PRESET_COLORS = [
   '#FBBF24', // Âmbar / Amarelo
 ];
 
-let reflectionWindowOpening = false;
-let reflectionWindowKnown = false;
-let reflectionWindowDesired = false;
-let reflectionWindowSuppressed = false;
-async function synchronizeReflectionWindow(active: boolean, viewWidth: number, viewHeight: number): Promise<void> {
-  if (!isTauri()) return;
-  reflectionWindowDesired = active;
-  if (!active) {
-    reflectionWindowSuppressed = false;
-    const existing = await WebviewWindow.getByLabel('phone-reflection');
-    reflectionWindowKnown = false;
-    reflectionWindowOpening = false;
-    if (existing) await existing.close();
-    return;
-  }
-  if (reflectionWindowSuppressed) return;
-  if (reflectionWindowKnown || reflectionWindowOpening) return;
-  reflectionWindowOpening = true;
-  const existing = await WebviewWindow.getByLabel('phone-reflection');
-  if (!reflectionWindowDesired) {
-    reflectionWindowOpening = false;
-    return;
-  }
-  if (existing) {
-    reflectionWindowKnown = true;
-    reflectionWindowOpening = false;
-    return;
-  }
-  const width = 420;
-  const height = Math.max(576, Math.min(996, width * viewHeight / Math.max(1, viewWidth) + 36));
-  const created = new WebviewWindow('phone-reflection', {
-    url: 'index.html?reflection=1',
-    title: 'NebulaInk — Reflexo do celular',
-    width,
-    height,
-    resizable: false,
-    decorations: true,
-    transparent: true,
-    alwaysOnTop: true,
-    skipTaskbar: true,
-    focus: false,
-    focusable: false,
-    visible: false,
-  });
-  void created.once('tauri://created', () => {
-    reflectionWindowKnown = true;
-    if (reflectionWindowDesired) {
-      void invoke('set_reflection_click_through', { enabled: true })
-        .then(() => { reflectionWindowOpening = false; })
-        .catch(() => {
-          reflectionWindowOpening = false;
-          reflectionWindowKnown = false;
-          void created.close();
-        });
-    } else {
-      reflectionWindowOpening = false;
-      void created.close();
-    }
-  });
-  void created.once('tauri://error', () => {
-    reflectionWindowOpening = false;
-    reflectionWindowKnown = false;
-  });
-  void created.once('tauri://destroyed', () => {
-    reflectionWindowKnown = false;
-    reflectionWindowOpening = false;
-    if (reflectionWindowDesired) reflectionWindowSuppressed = true;
-  });
+function buildDotsSvgDataUrl(spacing: number, opacity: number): string {
+  const clampedSpacing = Math.max(10, Math.min(100, Math.round(spacing)));
+  const alpha = Math.max(0.15, Math.min(1.0, opacity));
+  const half = clampedSpacing * 0.5;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${clampedSpacing}" height="${clampedSpacing}" viewBox="0 0 ${clampedSpacing} ${clampedSpacing}"><circle cx="${half}" cy="${half}" r="1.35" fill="#475569" fill-opacity="${alpha}"/></svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
 }
 
 export function App(): React.ReactElement {
@@ -156,6 +91,8 @@ export function App(): React.ReactElement {
 
   // Referências para renderização incremental Canvas 2D e cliente WebSocket integrado
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const paperSheetRef = useRef<HTMLDivElement | null>(null);
+  const paperGridRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<Canvas2DRenderer>(new Canvas2DRenderer());
   const spatialIndexRef = useRef<SpatialGridIndex>(new SpatialGridIndex());
   const provisionalStrokesRef = useRef<Map<string, Stroke>>(new Map());
@@ -190,13 +127,6 @@ export function App(): React.ReactElement {
 
   // Inicializar e escutar eventos em tempo real do servidor Desktop
   useEffect(() => {
-    let unlistenReflection: (() => void) | undefined;
-    if (isTauri()) {
-      void listen('reflection:user-closed', () => {
-        reflectionWindowSuppressed = true;
-        reflectionWindowKnown = false;
-      }).then((unlisten) => { unlistenReflection = unlisten; });
-    }
     desktopBridge
       .fetchState()
       .then((initial) => {
@@ -269,14 +199,12 @@ export function App(): React.ReactElement {
           break;
 
         case 'viewport.updated':
-          void synchronizeReflectionWindow(ev.active, ev.viewWidth, ev.viewHeight);
           break;
       }
     });
 
     return () => {
       unsubscribe();
-      unlistenReflection?.();
     };
   }, []);
 
@@ -538,17 +466,53 @@ export function App(): React.ReactElement {
 
     const currentSnap = pageSnapshotRef.current;
     const currentVp = viewportRef.current;
+    const pageWidth = currentSnap?.metadata.width ?? DEFAULT_PAGE_WIDTH;
+    const pageHeight = currentSnap?.metadata.height ?? DEFAULT_PAGE_HEIGHT;
+    const grid = currentSnap?.metadata.grid ?? DEFAULT_GRID_SETTINGS;
+    const rawBg = currentSnap?.metadata.backgroundColor ?? '#FFFFFF';
+    const isLightDefaultBg =
+      !rawBg || rawBg.toUpperCase() === '#FFFFFF' || rawBg.toUpperCase() === '#F8FAFC';
+    const resolvedBg = isLightDefaultBg ? '#0F172A' : rawBg;
+
+    const sheetEl = paperSheetRef.current;
+    if (sheetEl) {
+      sheetEl.style.transform = `translate3d(${currentVp.panX}px, ${currentVp.panY}px, 0)`;
+      sheetEl.style.width = `${pageWidth * currentVp.scale}px`;
+      sheetEl.style.height = `${pageHeight * currentVp.scale}px`;
+      sheetEl.style.backgroundColor = resolvedBg;
+      sheetEl.style.boxShadow = `${6 * currentVp.scale}px ${8 * currentVp.scale}px 0 rgba(0, 0, 0, 0.55)`;
+    }
+
+    const gridEl = paperGridRef.current;
+    if (gridEl) {
+      if (grid.enabled) {
+        const spacing = Math.max(10, Math.min(100, Math.round(grid.spacing)));
+        const cols = Math.max(0, Math.floor((pageWidth - 0.01) / spacing));
+        const rows = Math.max(0, Math.floor((pageHeight - 0.01) / spacing));
+        const tilePx = spacing * currentVp.scale;
+        gridEl.style.display = 'block';
+        gridEl.style.left = `${spacing * 0.5 * currentVp.scale}px`;
+        gridEl.style.top = `${spacing * 0.5 * currentVp.scale}px`;
+        gridEl.style.width = `${cols * tilePx}px`;
+        gridEl.style.height = `${rows * tilePx}px`;
+        gridEl.style.backgroundImage = buildDotsSvgDataUrl(spacing, grid.opacity);
+        gridEl.style.backgroundSize = `${tilePx}px ${tilePx}px`;
+      } else {
+        gridEl.style.display = 'none';
+      }
+    }
 
     rendererRef.current.render({
       canvas,
       committedStrokes: currentSnap?.strokes ?? [],
       provisionalStrokes: provisionalStrokesRef.current,
-      grid: currentSnap?.metadata.grid ?? DEFAULT_GRID_SETTINGS,
-      backgroundColor: currentSnap?.metadata.backgroundColor ?? '#FFFFFF',
+      grid,
+      backgroundColor: rawBg,
       viewport: currentVp,
-      pageWidth: currentSnap?.metadata.width ?? DEFAULT_PAGE_WIDTH,
-      pageHeight: currentSnap?.metadata.height ?? DEFAULT_PAGE_HEIGHT,
+      pageWidth,
+      pageHeight,
       eraserPreview: eraserPreviewRef.current,
+      transparent: true,
     });
   };
 
@@ -842,6 +806,19 @@ export function App(): React.ReactElement {
   };
 
   const currentGrid = pageSnapshot?.metadata.grid ?? DEFAULT_GRID_SETTINGS;
+  const currentPageWidth = pageSnapshot?.metadata.width ?? DEFAULT_PAGE_WIDTH;
+  const currentPageHeight = pageSnapshot?.metadata.height ?? DEFAULT_PAGE_HEIGHT;
+  const currentRawBg = pageSnapshot?.metadata.backgroundColor ?? '#FFFFFF';
+  const currentResolvedBg =
+    !currentRawBg ||
+    currentRawBg.toUpperCase() === '#FFFFFF' ||
+    currentRawBg.toUpperCase() === '#F8FAFC'
+      ? '#0F172A'
+      : currentRawBg;
+  const currentGridSpacing = Math.max(10, Math.min(100, Math.round(currentGrid.spacing)));
+  const currentGridCols = Math.max(0, Math.floor((currentPageWidth - 0.01) / currentGridSpacing));
+  const currentGridRows = Math.max(0, Math.floor((currentPageHeight - 0.01) / currentGridSpacing));
+  const currentGridTilePx = currentGridSpacing * viewport.scale;
 
   return (
     <div className="app-layout" onContextMenu={(e) => e.preventDefault()}>
@@ -1157,6 +1134,32 @@ export function App(): React.ReactElement {
 
         {/* Área de Escrita e Visualização + Barras de Navegação Discretas */}
         <div className="viewport-container">
+          <div
+            ref={paperSheetRef}
+            className="paper-sheet-layer"
+            style={{
+              transform: `translate3d(${viewport.panX}px, ${viewport.panY}px, 0)`,
+              width: `${currentPageWidth * viewport.scale}px`,
+              height: `${currentPageHeight * viewport.scale}px`,
+              backgroundColor: currentResolvedBg,
+              boxShadow: `${6 * viewport.scale}px ${8 * viewport.scale}px 0 rgba(0, 0, 0, 0.55)`,
+            }}
+          >
+            <div
+              ref={paperGridRef}
+              className="paper-sheet-dots"
+              style={{
+                display: currentGrid.enabled ? 'block' : 'none',
+                left: `${currentGridSpacing * 0.5 * viewport.scale}px`,
+                top: `${currentGridSpacing * 0.5 * viewport.scale}px`,
+                width: `${currentGridCols * currentGridTilePx}px`,
+                height: `${currentGridRows * currentGridTilePx}px`,
+                backgroundImage: buildDotsSvgDataUrl(currentGridSpacing, currentGrid.opacity),
+                backgroundSize: `${currentGridTilePx}px ${currentGridTilePx}px`,
+              }}
+            />
+          </div>
+
           <canvas
             ref={canvasRef}
             className="drawing-canvas"

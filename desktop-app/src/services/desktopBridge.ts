@@ -74,6 +74,9 @@ export type DesktopServerEvent =
       notebooks: NotebookSummary[];
       snapshot: PageStateSnapshot | null;
     }
+  | {
+      event: 'server.disconnected';
+    }
   | ({ event: 'viewport.updated' } & ViewportUpdatePayload);
 
 const DEFAULT_API_BASE = 'http://127.0.0.1:8765';
@@ -115,6 +118,9 @@ export class DesktopBackendBridge {
 
       ws.onclose = () => {
         this.ws = null;
+        for (const listener of this.listeners) {
+          listener({ event: 'server.disconnected' });
+        }
         if (this.listeners.size > 0 && this.reconnectTimer === null) {
           this.reconnectTimer = window.setTimeout(() => {
             this.reconnectTimer = null;

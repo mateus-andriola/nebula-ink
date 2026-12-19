@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "start": "node --experimental-strip-types scripts/orchestrator.ts",
+    "start:server": "node --experimental-strip-types scripts/orchestrator.ts server",
+    "start:desktop": "node --experimental-strip-types scripts/orchestrator.ts desktop",
+    "stop": "node --experimental-strip-types scripts/orchestrator.ts stop",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",

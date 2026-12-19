@@ -1,19 +1,41 @@
 /**
  * Renderizador Incremental Canvas 2D para o Aplicativo Desktop.
  *
- * Mantém um buffer offscreen para os traços confirmados e desenha de forma incremental
- * os lotes de pontos em tempo real (`stroke.begin` / `stroke.points`), garantindo baixa latência
- * sem redesenhar desnecessariamente toda a página a cada pacote WebSocket.
+ * Otimizado para páginas com grande volume de traços:
+ * 1. Detecção automática de append incremental no buffer offscreen (`committedLayer`), evitando
+ *    redesenhar traços antigos quando um novo traço é confirmado em `page.updated`.
+ * 2. Frustum Culling espacial pela `BoundingBox` lógica visível na janela.
+ * 3. Cache de geometria compilada (`Path2D`) agrupada por faixas quantizadas de pressão e LOD dinâmico.
+ * 4. Suporte a camada de papel/grade via CSS (`background-repeat: repeat`) com `transparent: true` ou fallback vetorial com Frustum Culling.
  */
 
 import {
+  type BoundingBox,
   DEFAULT_PAGE_HEIGHT,
   DEFAULT_PAGE_WIDTH,
   type GridSettings,
   type Stroke,
   type ViewportTransform,
   computePointWidth,
+  computeStrokeBoundingBox,
+  hasUniformPressure,
 } from '../../../protocol/src/index.ts';
+
+interface WidthBatch2D {
+  strokeWidth: number;
+  path: Path2D;
+}
+
+interface CompiledCanvasStroke {
+  strokeRef: Stroke;
+  boundingBox: BoundingBox;
+  resolvedColor: string;
+  singlePointRadius: number;
+  avgStrokeWidth: number;
+  uniformPath: Path2D | null;
+  lodPath: Path2D | null;
+  widthBatches: WidthBatch2D[];
+}
 
 export class Canvas2DRenderer {
   private committedLayer: HTMLCanvasElement | null = null;
@@ -29,6 +51,13 @@ export class Canvas2DRenderer {
   private lastPageWidth = DEFAULT_PAGE_WIDTH;
   private lastPageHeight = DEFAULT_PAGE_HEIGHT;
   private lastStrokesRef: Stroke[] | null = null;
+  private lastStrokeIds: string[] = [];
+
+  private readonly compiledStrokeCache = new Map<string, CompiledCanvasStroke>();
+
+  public lastRenderDurationMs = 0;
+  public lastRebuildDurationMs = 0;
+  public lastVisibleStrokeCount = 0;
 
   public markCommittedDirty(): void {
     this.committedDirty = true;
@@ -47,6 +76,7 @@ export class Canvas2DRenderer {
     eraserPreview?: { x: number; y: number; radius: number } | null;
     transparent?: boolean;
   }): void {
+    const renderStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const {
       canvas,
       committedStrokes,
@@ -67,18 +97,30 @@ export class Canvas2DRenderer {
     const width = canvas.width;
     const height = canvas.height;
     if (width <= 0 || height <= 0) return;
+
+    const effectiveScaleX = viewport.scale * viewportProjection.scaleX;
+    const effectiveScaleY = viewport.scale * viewportProjection.scaleY;
+    const effectiveScale = Math.max(0.001, Math.min(effectiveScaleX, effectiveScaleY));
+
     const applyViewport = (target: CanvasRenderingContext2D): void => {
       target.translate(
         viewport.panX * viewportProjection.scaleX,
         viewport.panY * viewportProjection.scaleY
       );
-      target.scale(
-        viewport.scale * viewportProjection.scaleX,
-        viewport.scale * viewportProjection.scaleY
-      );
+      target.scale(effectiveScaleX, effectiveScaleY);
     };
 
-    if (!this.committedLayer || this.lastWidth !== width || this.lastHeight !== height) {
+    const visBounds = this.computeVisibleLogicalBounds(
+      width,
+      height,
+      viewport,
+      viewportProjection
+    );
+
+    if (
+      (!this.committedLayer || this.lastWidth !== width || this.lastHeight !== height) &&
+      typeof document !== 'undefined'
+    ) {
       this.committedLayer = document.createElement('canvas');
       this.committedLayer.width = width;
       this.committedLayer.height = height;
@@ -88,16 +130,16 @@ export class Canvas2DRenderer {
       this.committedDirty = true;
     }
 
-    if (
+    const transformOrPageChanged =
       this.lastScale !== viewport.scale ||
       this.lastPanX !== viewport.panX ||
       this.lastPanY !== viewport.panY ||
       this.lastProjectionScaleX !== viewportProjection.scaleX ||
       this.lastProjectionScaleY !== viewportProjection.scaleY ||
       this.lastPageWidth !== pageWidth ||
-      this.lastPageHeight !== pageHeight ||
-      this.lastStrokesRef !== committedStrokes
-    ) {
+      this.lastPageHeight !== pageHeight;
+
+    if (transformOrPageChanged) {
       this.committedDirty = true;
       this.lastScale = viewport.scale;
       this.lastPanX = viewport.panX;
@@ -107,6 +149,28 @@ export class Canvas2DRenderer {
       this.lastPageWidth = pageWidth;
       this.lastPageHeight = pageHeight;
       this.lastStrokesRef = committedStrokes;
+    } else if (this.lastStrokesRef !== committedStrokes) {
+      this.lastStrokesRef = committedStrokes;
+      if (!this.committedDirty && this.committedCtx && this.isIncrementalAppend(committedStrokes)) {
+        // Desenha apenas os novos traços adicionados ao final sem reconstruir toda a camada!
+        const startIdx = this.lastStrokeIds.length;
+        if (startIdx < committedStrokes.length) {
+          this.committedCtx.save();
+          applyViewport(this.committedCtx);
+          for (let i = startIdx; i < committedStrokes.length; i++) {
+            const stroke = committedStrokes[i]!;
+            const compiled = this.getOrCompileStroke(stroke);
+            if (this.intersectsBounds(compiled.boundingBox, visBounds)) {
+              this.drawCompiledStroke(this.committedCtx, compiled, effectiveScale);
+            }
+            this.lastStrokeIds.push(stroke.id);
+          }
+          this.committedCtx.restore();
+        }
+      } else {
+        this.committedDirty = true;
+      }
+      this.pruneCompiledCacheIfNeeded(committedStrokes);
     }
 
     // 1. Limpar área externa da viewport (Modo Dark)
@@ -121,11 +185,9 @@ export class Canvas2DRenderer {
     applyViewport(ctx);
 
     if (!transparent) {
-      // Sombra da página
       ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
       ctx.fillRect(6, 8, pageWidth, pageHeight);
 
-      // Folha escura (#0F172A por padrão no modo dark)
       const isLightDefaultBg =
         !backgroundColor ||
         backgroundColor.toUpperCase() === '#FFFFFF' ||
@@ -133,27 +195,56 @@ export class Canvas2DRenderer {
       ctx.fillStyle = isLightDefaultBg ? '#0F172A' : backgroundColor;
       ctx.fillRect(0, 0, pageWidth, pageHeight);
 
-      // Borda nítida da folha escura
       ctx.strokeStyle = '#334155';
       ctx.lineWidth = 1.5 / viewport.scale;
       ctx.strokeRect(0, 0, pageWidth, pageHeight);
 
       if (grid.enabled) {
-        this.drawDottedGrid(ctx, grid, pageWidth, pageHeight);
+        this.drawDottedGrid(ctx, grid, pageWidth, pageHeight, visBounds);
       }
     }
     ctx.restore();
 
     // 3. Reconstruir camada incremental de traços confirmados apenas quando necessário
     if (this.committedDirty && this.committedCtx && this.committedLayer) {
+      const rebuildStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
       this.committedCtx.clearRect(0, 0, width, height);
       this.committedCtx.save();
       applyViewport(this.committedCtx);
-      for (const stroke of committedStrokes) {
-        this.drawStroke(this.committedCtx, stroke);
+
+      let visibleCount = 0;
+      this.lastStrokeIds = new Array<string>(committedStrokes.length);
+      for (let i = 0; i < committedStrokes.length; i++) {
+        const stroke = committedStrokes[i]!;
+        this.lastStrokeIds[i] = stroke.id;
+        const compiled = this.getOrCompileStroke(stroke);
+        if (!this.intersectsBounds(compiled.boundingBox, visBounds)) {
+          continue;
+        }
+        visibleCount++;
+        this.drawCompiledStroke(this.committedCtx, compiled, effectiveScale);
       }
+
       this.committedCtx.restore();
       this.committedDirty = false;
+      this.lastVisibleStrokeCount = visibleCount;
+      const rebuildEnd = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.lastRebuildDurationMs = rebuildEnd - rebuildStart;
+    } else if (!this.committedLayer) {
+      // Fallback para ambientes de teste sem DOM (document.createElement)
+      ctx.save();
+      applyViewport(ctx);
+      let visibleCount = 0;
+      for (const stroke of committedStrokes) {
+        const compiled = this.getOrCompileStroke(stroke);
+        if (!this.intersectsBounds(compiled.boundingBox, visBounds)) {
+          continue;
+        }
+        visibleCount++;
+        this.drawCompiledStroke(ctx, compiled, effectiveScale);
+      }
+      this.lastVisibleStrokeCount = visibleCount;
+      ctx.restore();
     }
 
     if (this.committedLayer) {
@@ -165,7 +256,7 @@ export class Canvas2DRenderer {
       ctx.save();
       applyViewport(ctx);
       for (const stroke of provisionalStrokes.values()) {
-        this.drawStroke(ctx, stroke);
+        this.drawDynamicStroke(ctx, stroke);
       }
       ctx.restore();
     }
@@ -183,6 +274,9 @@ export class Canvas2DRenderer {
       ctx.fill();
       ctx.restore();
     }
+
+    const renderEnd = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.lastRenderDurationMs = renderEnd - renderStart;
   }
 
   /**
@@ -197,41 +291,267 @@ export class Canvas2DRenderer {
     this.committedCtx.save();
     this.committedCtx.translate(viewport.panX, viewport.panY);
     this.committedCtx.scale(viewport.scale, viewport.scale);
-    this.drawStroke(this.committedCtx, stroke);
+    const compiled = this.getOrCompileStroke(stroke);
+    this.drawCompiledStroke(this.committedCtx, compiled, viewport.scale);
+    this.lastStrokeIds.push(stroke.id);
     this.committedCtx.restore();
+  }
+
+  private isIncrementalAppend(newStrokes: Stroke[]): boolean {
+    if (newStrokes.length < this.lastStrokeIds.length) {
+      return false;
+    }
+    for (let i = 0; i < this.lastStrokeIds.length; i++) {
+      if (newStrokes[i]!.id !== this.lastStrokeIds[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private computeVisibleLogicalBounds(
+    width: number,
+    height: number,
+    viewport: ViewportTransform,
+    projection: { scaleX: number; scaleY: number }
+  ): BoundingBox {
+    const sx = Math.max(0.0001, viewport.scale * projection.scaleX);
+    const sy = Math.max(0.0001, viewport.scale * projection.scaleY);
+    const tx = viewport.panX * projection.scaleX;
+    const ty = viewport.panY * projection.scaleY;
+
+    const minX = -tx / sx;
+    const minY = -ty / sy;
+    const maxX = (width - tx) / sx;
+    const maxY = (height - ty) / sy;
+
+    return {
+      minX: Math.min(minX, maxX),
+      minY: Math.min(minY, maxY),
+      maxX: Math.max(minX, maxX),
+      maxY: Math.max(minY, maxY),
+    };
+  }
+
+  private intersectsBounds(a: BoundingBox, b: BoundingBox): boolean {
+    return a.maxX >= b.minX && a.minX <= b.maxX && a.maxY >= b.minY && a.minY <= b.maxY;
   }
 
   private drawDottedGrid(
     ctx: CanvasRenderingContext2D,
     grid: GridSettings,
     pageWidth: number,
-    pageHeight: number
+    pageHeight: number,
+    visBounds: BoundingBox
   ): void {
-    const spacing = Math.max(10, Math.min(100, grid.spacing));
+    const spacing = Math.max(10, Math.min(100, Math.round(grid.spacing)));
     ctx.save();
     ctx.fillStyle = '#475569';
     ctx.globalAlpha = Math.max(0.15, Math.min(1.0, grid.opacity));
 
     const dotRadius = 1.35;
-    for (let y = spacing; y < pageHeight; y += spacing) {
-      for (let x = spacing; x < pageWidth; x += spacing) {
-        ctx.beginPath();
+    const startX = Math.max(spacing, Math.ceil(visBounds.minX / spacing) * spacing);
+    const endX = Math.min(pageWidth - 0.01, visBounds.maxX);
+    const startY = Math.max(spacing, Math.ceil(visBounds.minY / spacing) * spacing);
+    const endY = Math.min(pageHeight - 0.01, visBounds.maxY);
+
+    ctx.beginPath();
+    for (let y = startY; y <= endY; y += spacing) {
+      for (let x = startX; x <= endX; x += spacing) {
+        ctx.moveTo(x + dotRadius, y);
         ctx.arc(x, y, dotRadius, 0, Math.PI * 2);
-        ctx.fill();
       }
     }
+    ctx.fill();
     ctx.restore();
   }
 
   private resolveDarkCanvasStrokeColor(hex: string): string {
-    const upper = (hex || '').toUpperCase();
+    const upper = (hex || '').trim().toUpperCase();
     if (upper === '#111827' || upper === '#000000' || upper === '#0F172A') {
       return '#F8FAFC';
     }
     return hex;
   }
 
-  private drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
+  private pruneCompiledCacheIfNeeded(currentStrokes: Stroke[]): void {
+    if (this.compiledStrokeCache.size <= currentStrokes.length + 64) return;
+    const activeIds = new Set<string>();
+    for (const s of currentStrokes) {
+      activeIds.add(s.id);
+    }
+    for (const id of this.compiledStrokeCache.keys()) {
+      if (!activeIds.has(id)) {
+        this.compiledStrokeCache.delete(id);
+      }
+    }
+  }
+
+  private getOrCompileStroke(stroke: Stroke): CompiledCanvasStroke {
+    const existing = this.compiledStrokeCache.get(stroke.id);
+    if (existing && existing.strokeRef === stroke) {
+      return existing;
+    }
+    const compiled = this.compileStroke(stroke);
+    this.compiledStrokeCache.set(stroke.id, compiled);
+    return compiled;
+  }
+
+  private compileStroke(stroke: Stroke): CompiledCanvasStroke {
+    const pts = stroke.points;
+    const boundingBox = computeStrokeBoundingBox(stroke);
+    const resolvedColor = this.resolveDarkCanvasStrokeColor(stroke.color);
+
+    if (pts.length === 0) {
+      return {
+        strokeRef: stroke,
+        boundingBox,
+        resolvedColor,
+        singlePointRadius: 0,
+        avgStrokeWidth: stroke.baseWidth,
+        uniformPath: null,
+        lodPath: null,
+        widthBatches: [],
+      };
+    }
+
+    if (pts.length === 1) {
+      const w = computePointWidth(stroke.baseWidth, pts[0]!.pressure);
+      return {
+        strokeRef: stroke,
+        boundingBox,
+        resolvedColor,
+        singlePointRadius: w * 0.5,
+        avgStrokeWidth: w,
+        uniformPath: null,
+        lodPath: null,
+        widthBatches: [],
+      };
+    }
+
+    let pressureSum = pts[0]!.pressure;
+    for (let i = 1; i < pts.length; i++) {
+      pressureSum += pts[i]!.pressure;
+    }
+    const avgPressure = pressureSum / pts.length;
+    const avgStrokeWidth = computePointWidth(stroke.baseWidth, avgPressure);
+
+    if (typeof Path2D === 'undefined') {
+      return {
+        strokeRef: stroke,
+        boundingBox,
+        resolvedColor,
+        singlePointRadius: 0,
+        avgStrokeWidth,
+        uniformPath: null,
+        lodPath: null,
+        widthBatches: [],
+      };
+    }
+
+    const lodPath = new Path2D();
+    lodPath.moveTo(pts[0]!.x, pts[0]!.y);
+    for (let i = 1; i < pts.length; i++) {
+      lodPath.lineTo(pts[i]!.x, pts[i]!.y);
+    }
+
+    if (hasUniformPressure(pts)) {
+      return {
+        strokeRef: stroke,
+        boundingBox,
+        resolvedColor,
+        singlePointRadius: 0,
+        avgStrokeWidth,
+        uniformPath: lodPath,
+        lodPath,
+        widthBatches: [],
+      };
+    }
+
+    const bucketPaths = new Map<number, Path2D>();
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i]!;
+      const b = pts[i + 1]!;
+      const segPressure = (a.pressure + b.pressure) * 0.5;
+      const segWidth = computePointWidth(stroke.baseWidth, segPressure);
+      const bucketKey = Math.max(2, Math.round(segWidth * 4));
+      let path = bucketPaths.get(bucketKey);
+      if (!path) {
+        path = new Path2D();
+        bucketPaths.set(bucketKey, path);
+      }
+      path.moveTo(a.x, a.y);
+      path.lineTo(b.x, b.y);
+    }
+
+    const widthBatches: WidthBatch2D[] = [];
+    for (const [bucketKey, path] of bucketPaths.entries()) {
+      widthBatches.push({ strokeWidth: bucketKey / 4, path });
+    }
+
+    return {
+      strokeRef: stroke,
+      boundingBox,
+      resolvedColor,
+      singlePointRadius: 0,
+      avgStrokeWidth,
+      uniformPath: null,
+      lodPath,
+      widthBatches,
+    };
+  }
+
+  private drawCompiledStroke(
+    ctx: CanvasRenderingContext2D,
+    compiled: CompiledCanvasStroke,
+    effectiveScale: number
+  ): void {
+    const pts = compiled.strokeRef.points;
+    if (pts.length === 0) return;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = compiled.resolvedColor;
+    ctx.fillStyle = compiled.resolvedColor;
+
+    if (pts.length === 1) {
+      const p0 = pts[0]!;
+      ctx.beginPath();
+      ctx.arc(p0.x, p0.y, compiled.singlePointRadius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      return;
+    }
+
+    if (compiled.uniformPath) {
+      ctx.lineWidth = compiled.avgStrokeWidth;
+      ctx.stroke(compiled.uniformPath);
+      ctx.restore();
+      return;
+    }
+
+    if (compiled.lodPath && effectiveScale * compiled.strokeRef.baseWidth < 1.6) {
+      ctx.lineWidth = compiled.avgStrokeWidth;
+      ctx.stroke(compiled.lodPath);
+      ctx.restore();
+      return;
+    }
+
+    if (compiled.widthBatches.length > 0) {
+      for (const batch of compiled.widthBatches) {
+        ctx.lineWidth = batch.strokeWidth;
+        ctx.stroke(batch.path);
+      }
+      ctx.restore();
+      return;
+    }
+
+    ctx.restore();
+    this.drawDynamicStroke(ctx, compiled.strokeRef);
+  }
+
+  private drawDynamicStroke(ctx: CanvasRenderingContext2D, stroke: Stroke): void {
     const pts = stroke.points;
     if (pts.length === 0) return;
 
@@ -248,6 +568,18 @@ export class Canvas2DRenderer {
       ctx.beginPath();
       ctx.arc(p0.x, p0.y, r, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
+      return;
+    }
+
+    if (hasUniformPressure(pts)) {
+      ctx.lineWidth = computePointWidth(stroke.baseWidth, pts[0]!.pressure);
+      ctx.beginPath();
+      ctx.moveTo(pts[0]!.x, pts[0]!.y);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i]!.x, pts[i]!.y);
+      }
+      ctx.stroke();
       ctx.restore();
       return;
     }

@@ -12,6 +12,7 @@ import {
   applyPinchZoom,
   createDefaultViewport,
   screenToLogical,
+  simplifyStrokePoints,
 } from './geometry.ts';
 
 export type FingerMode = 'both' | 'vertical' | 'horizontal' | 'none';
@@ -410,7 +411,7 @@ export class NotebookInputController {
         }
         const committedStroke: Stroke = {
           ...this.provisionalStroke,
-          points: [...this.provisionalStroke.points],
+          points: simplifyStrokePoints(this.provisionalStroke.points),
         };
         this.provisionalStroke = null;
         this.spatialIndex.insert(committedStroke);

@@ -90,6 +90,17 @@ data class PageSelectPayload(
 )
 
 @Serializable
+data class ViewportUpdatePayload(
+    val pageId: String,
+    val active: Boolean,
+    val scale: Float,
+    val panX: Float,
+    val panY: Float,
+    val viewWidth: Float,
+    val viewHeight: Float
+)
+
+@Serializable
 data class OperationAckPayload(
     val operationId: String,
     val pageId: String,

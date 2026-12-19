@@ -515,7 +515,7 @@ export class NotebookDatabase {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?)
           ON CONFLICT(id) DO UPDATE SET
             points_json = excluded.points_json,
-            is_deleted = 0`
+            is_deleted = CASE WHEN strokes.deleted_op_id IS NOT NULL THEN 1 ELSE 0 END`
         )
         .run(
           stroke.id,
@@ -579,9 +579,40 @@ export class NotebookDatabase {
       const markStmt = this.db.prepare(
         'UPDATE strokes SET is_deleted = 1, deleted_op_id = ? WHERE id = ? AND page_id = ?'
       );
+      const tombstoneStmt = this.db.prepare(
+        `INSERT INTO strokes (
+          id, page_id, notebook_id, color, base_width, tool_type,
+          points_json, is_deleted, created_op_id, deleted_op_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          is_deleted = 1,
+          deleted_op_id = excluded.deleted_op_id`
+      );
+
+      const fallbackById = new Map<string, Stroke>();
+      for (const s of removedStrokesFallback) {
+        fallbackById.set(s.id, s);
+      }
 
       for (const strokeId of targetStrokeIds) {
-        markStmt.run(operationId, strokeId, pageId);
+        const info = markStmt.run(operationId, strokeId, pageId);
+        if (info.changes === 0) {
+          const fallback = fallbackById.get(strokeId);
+          if (fallback) {
+            tombstoneStmt.run(
+              fallback.id,
+              pageId,
+              notebookId,
+              fallback.color,
+              fallback.baseWidth,
+              fallback.toolType,
+              JSON.stringify(fallback.points),
+              operationId,
+              operationId,
+              fallback.createdAt || now
+            );
+          }
+        }
       }
 
       this.db

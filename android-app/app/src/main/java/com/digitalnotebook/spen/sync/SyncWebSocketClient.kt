@@ -3,9 +3,11 @@ package com.digitalnotebook.spen.sync
 import com.digitalnotebook.spen.data.PendingOperationDao
 import com.digitalnotebook.spen.data.PendingOperationEntity
 import com.digitalnotebook.spen.model.ConnectionStatus
+import com.digitalnotebook.spen.model.DisplayBounds
 import com.digitalnotebook.spen.model.EraseOperationRecord
 import com.digitalnotebook.spen.model.Stroke
 import com.digitalnotebook.spen.model.StrokePoint
+import com.digitalnotebook.spen.model.ViewportTransform
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,6 +64,9 @@ class SyncWebSocketClient(
     private val _serverSyncState = MutableStateFlow<ServerSessionSyncPayload?>(null)
     val serverSyncState: StateFlow<ServerSessionSyncPayload?> = _serverSyncState.asStateFlow()
 
+    private val _displayBounds = MutableStateFlow<DisplayBounds?>(null)
+    val displayBounds: StateFlow<DisplayBounds?> = _displayBounds.asStateFlow()
+
     init {
         // Inicia conexão automática na LAN / ADB Reverse ao abrir o app no S24 Ultra
         openSocket(isResume = false)
@@ -104,6 +109,7 @@ class SyncWebSocketClient(
     }
 
     private fun openSocket(isResume: Boolean) {
+        reconnectJob?.cancel()
         val url = currentWsUrl ?: candidateUrls.first()
         _connectionStatus.value = if (isResume) {
             ConnectionStatus.RECONNECTING
@@ -112,9 +118,13 @@ class SyncWebSocketClient(
         }
 
         val request = Request.Builder().url(url).build()
-        webSocket?.cancel()
+        val previousSocket = webSocket
+        webSocket = null
+        previousSocket?.cancel()
         webSocket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
+            override fun onOpen(ws: WebSocket, response: Response) {
+                if (ws !== this@SyncWebSocketClient.webSocket) return
+                reconnectJob?.cancel()
                 if (isResume && sessionId != null && sessionResumeToken != null) {
                     val resumeMsg = ProtocolSerializer.encodeMessage(
                         type = "session.resume",
@@ -125,7 +135,7 @@ class SyncWebSocketClient(
                             lastAckedOperationId = lastAckedOperationId
                         )
                     )
-                    webSocket.send(resumeMsg)
+                    ws.send(resumeMsg)
                 } else {
                     val startMsg = ProtocolSerializer.encodeMessage(
                         type = "session.start",
@@ -135,15 +145,17 @@ class SyncWebSocketClient(
                             deviceName = deviceName
                         )
                     )
-                    webSocket.send(startMsg)
+                    ws.send(startMsg)
                 }
             }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
+            override fun onMessage(ws: WebSocket, text: String) {
+                if (ws !== this@SyncWebSocketClient.webSocket) return
                 handleIncomingMessage(text)
             }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (ws !== this@SyncWebSocketClient.webSocket) return
                 _lastError.value = t.message ?: "Falha na conexão Wi-Fi local"
                 // Alterna entre IP Wi-Fi LAN (192.168.100.8) e USB Reverse (127.0.0.1) se falhar
                 candidateIndex = (candidateIndex + 1) % candidateUrls.size
@@ -151,7 +163,8 @@ class SyncWebSocketClient(
                 scheduleReconnect()
             }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (ws !== this@SyncWebSocketClient.webSocket) return
                 if (shouldReconnect && code != 1000) {
                     scheduleReconnect()
                 } else {
@@ -164,6 +177,14 @@ class SyncWebSocketClient(
     private fun handleIncomingMessage(raw: String) {
         val envelope = runCatching { ProtocolSerializer.decodeEnvelope(raw) }.getOrNull() ?: return
         when (envelope.type) {
+            "display.bounds" -> {
+                val width = envelope.payload["width"]?.jsonPrimitive?.content?.toFloatOrNull()
+                val height = envelope.payload["height"]?.jsonPrimitive?.content?.toFloatOrNull()
+                if (width != null && height != null && width > 0f && height > 0f) {
+                    _displayBounds.value = DisplayBounds(width, height)
+                }
+            }
+
             "session.start" -> {
                 val incomingSessionId = envelope.payload["sessionId"]?.jsonPrimitive?.content
                 val incomingResume = envelope.payload["sessionResumeToken"]?.jsonPrimitive?.content
@@ -175,15 +196,29 @@ class SyncWebSocketClient(
                 }
                 val approved = envelope.payload["approved"]?.jsonPrimitive?.booleanOrNull ?: true
                 if (approved) {
-                    _connectionStatus.value = ConnectionStatus.CONNECTED_SYNCED
+                    val activeUrl = currentWsUrl
+                    if (!activeUrl.isNullOrBlank()) {
+                        candidateUrls.remove(activeUrl)
+                        candidateUrls.add(0, activeUrl)
+                        candidateIndex = 0
+                    }
                     val syncPayload = runCatching {
                         ProtocolSerializer.decodePayload<ServerSessionSyncPayload>(envelope)
                     }.getOrNull()
-                    if (syncPayload != null) {
-                        _serverSyncState.value = syncPayload
-                    }
-                    if (incomingResume != "sync_update") {
-                        flushPendingOperations()
+                    val shouldFlush = incomingResume != "sync_update"
+                    scope.launch {
+                        val pending = pendingDao.getAllPendingOrdered()
+                        if (syncPayload != null) {
+                            _serverSyncState.value = reconcileSyncWithPending(syncPayload, pending)
+                        }
+                        if (shouldFlush && pending.isNotEmpty()) {
+                            _connectionStatus.value = ConnectionStatus.CONNECTED_SYNCING
+                            for (op in pending) {
+                                webSocket?.send(op.serializedEnvelopeJson)
+                            }
+                        } else {
+                            _connectionStatus.value = ConnectionStatus.CONNECTED_SYNCED
+                        }
                     }
                 } else {
                     _connectionStatus.value = ConnectionStatus.AWAITING_APPROVAL
@@ -284,6 +319,29 @@ class SyncWebSocketClient(
         webSocket?.send(jsonMsg)
     }
 
+    fun sendViewportUpdate(
+        pageId: String,
+        active: Boolean,
+        viewport: ViewportTransform,
+        viewWidth: Float,
+        viewHeight: Float
+    ) {
+        if (viewWidth <= 0f || viewHeight <= 0f) return
+        val jsonMsg = ProtocolSerializer.encodeMessage(
+            type = "viewport.update",
+            payload = ViewportUpdatePayload(
+                pageId = pageId,
+                active = active,
+                scale = viewport.scale,
+                panX = viewport.panX,
+                panY = viewport.panY,
+                viewWidth = viewWidth,
+                viewHeight = viewHeight
+            )
+        )
+        webSocket?.send(jsonMsg)
+    }
+
     fun sendStrokeCancelled(stroke: Stroke, operationId: String) {
         val jsonMsg = ProtocolSerializer.encodeMessage(
             type = "stroke.end",
@@ -318,6 +376,52 @@ class SyncWebSocketClient(
         )
     }
 
+    private fun reconcileSyncWithPending(
+        syncPayload: ServerSessionSyncPayload,
+        pending: List<PendingOperationEntity>
+    ): ServerSessionSyncPayload {
+        val activePage = syncPayload.activePage ?: return syncPayload
+        if (pending.isEmpty()) return syncPayload
+
+        val pageId = activePage.metadata.id
+        val strokesMap = LinkedHashMap<String, Stroke>(activePage.strokes.size + 16)
+        for (s in activePage.strokes) {
+            strokesMap[s.id] = s
+        }
+
+        for (op in pending) {
+            if (op.pageId != pageId) continue
+            val env = runCatching {
+                ProtocolSerializer.decodeEnvelope(op.serializedEnvelopeJson)
+            }.getOrNull() ?: continue
+
+            when (op.messageType) {
+                "stroke.end" -> {
+                    val payload = runCatching {
+                        ProtocolSerializer.decodePayload<StrokeEndPayload>(env)
+                    }.getOrNull() ?: continue
+                    if (!payload.cancelled) {
+                        strokesMap[payload.stroke.id] = payload.stroke
+                    } else {
+                        strokesMap.remove(payload.stroke.id)
+                    }
+                }
+                "strokes.erase" -> {
+                    val payload = runCatching {
+                        ProtocolSerializer.decodePayload<StrokesErasePayload>(env)
+                    }.getOrNull() ?: continue
+                    for (targetId in payload.targetStrokeIds) {
+                        strokesMap.remove(targetId)
+                    }
+                }
+            }
+        }
+
+        return syncPayload.copy(
+            activePage = activePage.copy(strokes = strokesMap.values.toList())
+        )
+    }
+
     fun enqueueAndSendErase(eraseRecord: EraseOperationRecord) {
         val jsonMsg = ProtocolSerializer.encodeMessage(
             type = "strokes.erase",
@@ -329,13 +433,30 @@ class SyncWebSocketClient(
                 removedStrokes = eraseRecord.removedStrokes
             )
         )
-        enqueueDurableOperation(
-            operationId = eraseRecord.operationId,
-            notebookId = eraseRecord.notebookId,
-            pageId = eraseRecord.pageId,
-            messageType = "strokes.erase",
-            jsonMsg = jsonMsg
-        )
+        val erasedIds = eraseRecord.targetStrokeIds.toSet()
+        scope.launch {
+            val pending = pendingDao.getAllPendingOrdered()
+            for (op in pending) {
+                if (op.pageId == eraseRecord.pageId && op.messageType == "stroke.end") {
+                    val env = runCatching {
+                        ProtocolSerializer.decodeEnvelope(op.serializedEnvelopeJson)
+                    }.getOrNull() ?: continue
+                    val payload = runCatching {
+                        ProtocolSerializer.decodePayload<StrokeEndPayload>(env)
+                    }.getOrNull() ?: continue
+                    if (payload.stroke.id in erasedIds) {
+                        pendingDao.acknowledge(op.operationId)
+                    }
+                }
+            }
+            enqueueDurableOperation(
+                operationId = eraseRecord.operationId,
+                notebookId = eraseRecord.notebookId,
+                pageId = eraseRecord.pageId,
+                messageType = "strokes.erase",
+                jsonMsg = jsonMsg
+            )
+        }
     }
 
     fun enqueueAndSendUndo(operationId: String, notebookId: String, pageId: String, targetOpId: String? = null) {

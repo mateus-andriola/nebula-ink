@@ -15,6 +15,8 @@
 
     <application
         android:allowBackup="true"
+        android:icon="@drawable/ic_nebula_mobile"
+        android:roundIcon="@drawable/ic_nebula_mobile"
         android:label="NebulaInk S Pen"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"

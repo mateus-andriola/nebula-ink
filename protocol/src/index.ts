@@ -14,7 +14,7 @@ import {
   type StrokePoint,
 } from './geometry.ts';
 
-export const MAX_MESSAGE_BYTES = 512 * 1024; // 512 KB
+export const MAX_MESSAGE_BYTES = 16 * 1024 * 1024; // 16 MB, inclui traços completos reenviados pelo celular
 export const MAX_POINTS_PER_BATCH = 500;
 export const ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 export const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/;
@@ -86,6 +86,7 @@ export type ProtocolMessageType =
   | 'operation.undo'
   | 'operation.redo'
   | 'page.select'
+  | 'viewport.update'
   | 'operation.ack'
   | 'session.error';
 
@@ -172,6 +173,16 @@ export interface PageSelectPayload {
   pageSnapshot?: PageStateSnapshot;
 }
 
+export interface ViewportUpdatePayload {
+  pageId: string;
+  active: boolean;
+  scale: number;
+  panX: number;
+  panY: number;
+  viewWidth: number;
+  viewHeight: number;
+}
+
 export interface OperationAckPayload {
   operationId: string;
   pageId: string;
@@ -209,6 +220,7 @@ export type ProtocolMessage =
   | { type: 'operation.undo'; timestamp: number; payload: OperationUndoPayload }
   | { type: 'operation.redo'; timestamp: number; payload: OperationRedoPayload }
   | { type: 'page.select'; timestamp: number; payload: PageSelectPayload }
+  | { type: 'viewport.update'; timestamp: number; payload: ViewportUpdatePayload }
   | { type: 'operation.ack'; timestamp: number; payload: OperationAckPayload }
   | { type: 'session.error'; timestamp: number; payload: SessionErrorPayload };
 
@@ -410,11 +422,16 @@ export function parseAndValidateProtocolMessage(raw: string | Buffer): Validatio
     }
 
     case 'stroke.end': {
+      const isCancelled = payload.cancelled === true;
+      const strokeCandidate = payload.stroke as Record<string, unknown> | undefined;
+      const validStrokePayload = isCancelled
+        ? Boolean(strokeCandidate && isValidId(strokeCandidate.id))
+        : isValidStroke(payload.stroke);
       if (
         !isValidId(payload.operationId) ||
         !isValidId(payload.notebookId) ||
         !isValidId(payload.pageId) ||
-        !isValidStroke(payload.stroke)
+        !validStrokePayload
       ) {
         return {
           valid: false,
@@ -472,6 +489,26 @@ export function parseAndValidateProtocolMessage(raw: string | Buffer): Validatio
           valid: false,
           errorCode: 'INVALID_MESSAGE_FORMAT',
           errorReason: 'Invalid page.select payload.',
+        };
+      }
+      break;
+    }
+
+    case 'viewport.update': {
+      if (
+        !isValidId(payload.pageId) ||
+        typeof payload.active !== 'boolean' ||
+        ![payload.scale, payload.panX, payload.panY, payload.viewWidth, payload.viewHeight].every(
+          (value) => typeof value === 'number' && Number.isFinite(value)
+        ) ||
+        (payload.scale as number) <= 0 ||
+        (payload.viewWidth as number) <= 0 ||
+        (payload.viewHeight as number) <= 0
+      ) {
+        return {
+          valid: false,
+          errorCode: 'INVALID_MESSAGE_FORMAT',
+          errorReason: 'Invalid viewport.update payload.',
         };
       }
       break;

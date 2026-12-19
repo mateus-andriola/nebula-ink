@@ -58,7 +58,7 @@ export function createDefaultViewport(): ViewportTransform {
     panX: 0.0,
     panY: 0.0,
     minScale: 0.25,
-    maxScale: 5.0,
+    maxScale: 10.0,
   };
 }
 
@@ -264,6 +264,93 @@ export function doesEraserSegmentIntersectStroke(
 }
 
 /**
+ * Verifica se todos os pontos de um traço possuem variação de pressão desprezível,
+ * permitindo desenhá-lo em uma única chamada Path2D.
+ */
+export function hasUniformPressure(points: StrokePoint[], tolerance = 0.025): boolean {
+  if (points.length <= 2) return true;
+  let minP = points[0]!.pressure;
+  let maxP = minP;
+  for (let i = 1; i < points.length; i++) {
+    const p = points[i]!.pressure;
+    if (p < minP) minP = p;
+    if (p > maxP) maxP = p;
+    if (maxP - minP > tolerance) return false;
+  }
+  return true;
+}
+
+/**
+ * Simplifica pontos redundantes/colineares de 240Hz preservando extremidades, cantos e variações de pressão.
+ * Traços curtos (<= 8 pontos) permanecem inalterados.
+ */
+export function simplifyStrokePoints(
+  points: StrokePoint[],
+  positionEpsilon = 0.14,
+  pressureEpsilon = 0.02
+): StrokePoint[] {
+  if (points.length <= 8) return points;
+
+  const keep = new Uint8Array(points.length);
+  keep[0] = 1;
+  keep[points.length - 1] = 1;
+
+  const stack: number[] = [0, points.length - 1];
+  while (stack.length >= 2) {
+    const end = stack.pop()!;
+    const start = stack.pop()!;
+    if (end - start <= 1) continue;
+
+    const a = points[start]!;
+    const b = points[end]!;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+
+    let maxScore = -1;
+    let maxPressureDiff = 0;
+    let splitIdx = -1;
+
+    for (let i = start + 1; i < end; i++) {
+      const pt = points[i]!;
+      const t =
+        lenSq <= 1e-9
+          ? 0
+          : Math.max(0, Math.min(1, ((pt.x - a.x) * dx + (pt.y - a.y) * dy) / lenSq));
+      const projX = a.x + t * dx;
+      const projY = a.y + t * dy;
+      const geomDist = Math.hypot(pt.x - projX, pt.y - projY);
+      const interpP = a.pressure + t * (b.pressure - a.pressure);
+      const pDiff = Math.abs(pt.pressure - interpP);
+
+      const score = geomDist + (pDiff / pressureEpsilon) * positionEpsilon * 0.5;
+      if (score > maxScore) {
+        maxScore = score;
+        maxPressureDiff = pDiff;
+        splitIdx = i;
+      }
+    }
+
+    if (splitIdx !== -1 && (maxScore > positionEpsilon || maxPressureDiff > pressureEpsilon)) {
+      keep[splitIdx] = 1;
+      stack.push(start, splitIdx, splitIdx, end);
+    }
+  }
+
+  let keptCount = 0;
+  for (let i = 0; i < keep.length; i++) {
+    if (keep[i]) keptCount++;
+  }
+  if (keptCount === points.length) return points;
+
+  const simplified: StrokePoint[] = [];
+  for (let i = 0; i < points.length; i++) {
+    if (keep[i]) simplified.push(points[i]!);
+  }
+  return simplified;
+}
+
+/**
  * Grade Espacial Uniforme (SpatialGridIndex) para consulta rápida de traços candidatos
  * em páginas extensas.
  */
@@ -347,6 +434,23 @@ export class SpatialGridIndex {
 
   public getAllStrokes(): Stroke[] {
     return Array.from(this.strokesById.values());
+  }
+
+  public getBoundingBox(strokeId: string): BoundingBox | undefined {
+    return this.bboxesById.get(strokeId);
+  }
+
+  public queryViewport(minX: number, minY: number, maxX: number, maxY: number): Stroke[] {
+    if (this.strokesById.size === 0 || maxX < minX || maxY < minY) return [];
+    const visible: Stroke[] = [];
+    for (const [id, stroke] of this.strokesById.entries()) {
+      const bbox = this.bboxesById.get(id);
+      if (!bbox) continue;
+      if (bbox.maxX >= minX && bbox.minX <= maxX && bbox.maxY >= minY && bbox.minY <= maxY) {
+        visible.push(stroke);
+      }
+    }
+    return visible;
   }
 
   /**

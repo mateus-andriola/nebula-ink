@@ -41,6 +41,9 @@ export function ScreenReflectionApp(): React.ReactElement {
         case 'viewport.updated':
           setPhoneViewport(event.active ? event : null);
           break;
+        case 'server.disconnected':
+          setPhoneViewport(null);
+          break;
         case 'stroke.begin':
           provisionalRef.current.set(event.stroke.id, event.stroke);
           setRevision((revision) => revision + 1);

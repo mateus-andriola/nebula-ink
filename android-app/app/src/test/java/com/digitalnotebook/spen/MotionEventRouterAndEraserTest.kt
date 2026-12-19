@@ -1,6 +1,7 @@
 package com.digitalnotebook.spen
 
 import com.digitalnotebook.spen.engine.PageDocumentEngine
+import com.digitalnotebook.spen.engine.StrokeGeometryMath
 import com.digitalnotebook.spen.input.HistoricalPointSample
 import com.digitalnotebook.spen.input.MotionEventRouter
 import com.digitalnotebook.spen.input.MotionRouterCallbacks
@@ -286,5 +287,43 @@ class MotionEventRouterAndEraserTest {
         assertEquals("op_test_1", payload.operationId)
         assertEquals("stk_test_1", payload.stroke.id)
         assertEquals(0.75f, payload.stroke.points.first().pressure, 0.001f)
+    }
+
+    @Test
+    fun `point simplification and spatial viewport culling optimize large stroke counts`() {
+        val densePoints = (0 until 120).map { i ->
+            StrokePoint(x = i * 2f, y = 100f, pressure = 0.55f, t = i * 4L)
+        }
+        val simplified = StrokeGeometryMath.simplifyStrokePoints(densePoints)
+        assertTrue("Expected collinear points to be simplified", simplified.size < 15)
+        assertEquals(0f, simplified.first().x, 0.001f)
+        assertEquals(238f, simplified.last().x, 0.001f)
+        assertTrue(StrokeGeometryMath.hasUniformPressure(densePoints))
+
+        val engine = PageDocumentEngine("nb_perf", "page_perf")
+        for (i in 0 until 2000) {
+            val col = i % 40
+            val row = i / 40
+            val bx = col * 100f
+            val by = row * 100f
+            engine.applyAddStroke(
+                "op_bulk_$i",
+                Stroke(
+                    id = "stk_bulk_$i",
+                    pageId = "page_perf",
+                    notebookId = "nb_perf",
+                    color = "#F8FAFC",
+                    baseWidth = 3f,
+                    points = listOf(
+                        StrokePoint(bx, by, 0.5f, t = 0L),
+                        StrokePoint(bx + 40f, by + 40f, 0.5f, t = 8L)
+                    ),
+                    createdAt = 1000L + i
+                )
+            )
+        }
+
+        val visible = engine.spatialIndex.queryViewport(0f, 0f, 350f, 350f)
+        assertEquals(16, visible.size)
     }
 }

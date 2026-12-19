@@ -559,7 +559,26 @@ kbd {
   background: #020617;
 }
 
+.paper-sheet-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  outline: 1.5px solid #334155;
+  pointer-events: none;
+  z-index: 0;
+  will-change: transform;
+}
+
+.paper-sheet-dots {
+  position: absolute;
+  background-repeat: repeat;
+  background-position: 0 0;
+  pointer-events: none;
+}
+
 .drawing-canvas {
+  position: relative;
+  z-index: 1;
   width: 100%;
   height: 100%;
   display: block;

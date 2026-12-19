@@ -90,9 +90,8 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder.on_window_event(|window, event| {
         if window.label() == "main" {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                window.app_handle().exit(0);
             }
         }
     });
@@ -160,8 +159,14 @@ pub fn run() {
                         })
                         .build(),
                 )?;
-                app.global_shortcut().register("CmdOrCtrl+Shift+F9")?;
-                app.global_shortcut().register("CmdOrCtrl+Shift+F10")?;
+                let _ = app.global_shortcut().register("CmdOrCtrl+Shift+F9");
+                let _ = app.global_shortcut().register("CmdOrCtrl+Shift+F10");
+
+                if let Some(main_window) = app.get_webview_window("main") {
+                    let _ = main_window.show();
+                    let _ = main_window.unminimize();
+                    let _ = main_window.set_focus();
+                }
             }
             Ok(())
         })

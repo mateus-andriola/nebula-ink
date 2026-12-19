@@ -13,6 +13,8 @@ const val DEFAULT_PAGE_WIDTH = 1000.0f
 const val DEFAULT_PAGE_HEIGHT = 1414.2135f
 const val DEFAULT_SPATIAL_CELL_SIZE = 50.0f
 
+data class DisplayBounds(val width: Float, val height: Float)
+
 @Serializable
 data class StrokePoint(
     val x: Float,
@@ -48,7 +50,7 @@ data class ViewportTransform(
     val panX: Float = 0.0f,
     val panY: Float = 0.0f,
     val minScale: Float = 0.25f,
-    val maxScale: Float = 5.0f
+    val maxScale: Float = 10.0f
 ) {
     fun screenToLogical(screenX: Float, screenY: Float): Pair<Float, Float> {
         val safeScale = if (scale > 0.0001f) scale else 1.0f

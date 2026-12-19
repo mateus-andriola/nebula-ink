@@ -90,6 +90,14 @@ export function DesktopHostApp(): React.ReactElement {
       setError(cause instanceof Error ? cause.message : 'Não foi possível mover a camada para o monitor.');
     });
 
+    if (layerEnabledRef.current) {
+      void synchronizeDesktopOverlay(true)
+        .then(() => setLayerVisible(true))
+        .catch((cause: unknown) => {
+          setError(cause instanceof Error ? cause.message : 'Não foi possível abrir a camada.');
+        });
+    }
+
     let published = false;
     const publishSelectedBounds = (): void => {
       if (published) return;
@@ -107,18 +115,20 @@ export function DesktopHostApp(): React.ReactElement {
     void desktopBridge.fetchState().then((state) => setStatus(state.status)).catch(() => {});
 
     const unsubscribe = desktopBridge.connectRealtime((event) => {
-      if (event.event === 'desktop.init' || event.event === 'status.updated') {
+      if (event.event === 'desktop.init') {
         setStatus(event.status);
+        setError(null);
+        void createPairingCode();
+      } else if (event.event === 'status.updated') {
+        setStatus(event.status);
+      } else if (event.event === 'server.disconnected') {
+        setStatus(null);
+        layerActiveRef.current = false;
+        setLayerActive(false);
       }
       if (event.event === 'viewport.updated') {
         layerActiveRef.current = event.active;
         setLayerActive(event.active);
-        const shouldShow = event.active && layerEnabledRef.current;
-        setLayerVisible(shouldShow);
-        void synchronizeDesktopOverlay(shouldShow)
-          .catch((cause: unknown) => {
-            setError(cause instanceof Error ? cause.message : 'Não foi possível atualizar a camada.');
-          });
       }
     });
 
@@ -279,7 +289,11 @@ export function DesktopHostApp(): React.ReactElement {
             <h2>Leia o QR Code</h2>
           </div>
           <span className={`host-connection-pill ${status?.connectedMobileCount ? 'connected' : ''}`}>
-            {status?.connectedMobileCount ? 'Conectado' : 'Aguardando'}
+            {!status
+              ? 'Servidor desligado'
+              : status.connectedMobileCount
+                ? 'Conectado'
+                : 'Aguardando'}
           </span>
         </div>
         <div className="host-pairing-body">

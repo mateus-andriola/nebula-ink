@@ -49,7 +49,7 @@ npm.cmd run dev
 ```
 
 Ao executar `npm.cmd run dev`:
-1. O Vite inicia a interface Desktop em `http://localhost:5173`.
+1. O Vite inicia a interface web existente em `http://localhost:5173`.
 2. O plugin integrado inicia automaticamente o **Servidor Local WebSocket + SQLite** na porta `8765` (criando o banco durável `desktop-app/digital_notebook.sqlite` e escutando na interface Wi-Fi local `192.168.100.8:8765`).
 
 ### Executando com Tauri 2 (Quando Rust estiver instalado)
@@ -58,6 +58,27 @@ Ao executar `npm.cmd run dev`:
 cd desktop-app
 npm.cmd run tauri dev
 ```
+
+Para compilar a versão macOS em um Mac com Xcode Command Line Tools e Rust:
+
+```sh
+cd desktop-app
+npm install
+npm run tauri:mac
+```
+
+O empacotamento para distribuição pública fora da App Store requer assinatura e notarização da Apple.
+
+### Escrita do celular sobre outros aplicativos do computador
+
+O comando `npm.cmd run tauri dev` abre o painel nativo NebulaInk para parear o celular e controlar a camada. Ele não abre o caderno web como janela principal. O editor web continua disponível com `npm.cmd run dev` no navegador.
+
+No aplicativo Android, toque em **▣ PC** para abrir uma camada transparente que cobre o monitor inteiro, sobre os outros programas. A tela toda pode receber traços. Um contorno pontilhado no monitor mostra a região visível no celular, mantendo a proporção e a orientação do quadro, e acompanha o zoom e o deslocamento feitos nele.
+
+Por padrão, a camada deixa os cliques passarem para os aplicativos abaixo e não captura o teclado. **Ctrl+Shift+F9** (ou **⌘+Shift+F9** no Mac) mostra ou oculta a camada sem bloquear o computador. **Ctrl+Shift+F10** fecha a camada. Toque em **▣ PC** no celular para encerrá-la.
+
+O caderno e o formato dos traços mantêm o comportamento atual; a nova mensagem de sincronização carrega somente estado de visualização.
+O espelho transparente requer o aplicativo Desktop nativo Tauri; a versão aberta apenas em uma aba do navegador continua com o comportamento atual.
 
 ---
 

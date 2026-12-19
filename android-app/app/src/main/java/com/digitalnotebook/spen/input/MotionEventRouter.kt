@@ -4,6 +4,7 @@ import android.view.MotionEvent
 import com.digitalnotebook.spen.engine.PageDocumentEngine
 import com.digitalnotebook.spen.engine.WholeStrokeEraserSession
 import com.digitalnotebook.spen.model.ActiveUiTool
+import com.digitalnotebook.spen.model.BoundingBox
 import com.digitalnotebook.spen.model.EraseOperationRecord
 import com.digitalnotebook.spen.model.FingerMode
 import com.digitalnotebook.spen.model.InputPreferences
@@ -13,10 +14,13 @@ import com.digitalnotebook.spen.model.ShapeToolKind
 import com.digitalnotebook.spen.model.Stroke
 import com.digitalnotebook.spen.model.StrokePoint
 import com.digitalnotebook.spen.model.ViewportTransform
+import com.digitalnotebook.spen.engine.StrokeGeometryMath
 import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.min
+import kotlin.math.sqrt
 
 enum class NativeToolKind {
     STYLUS,
@@ -31,6 +35,19 @@ enum class ResolvedPointerRole {
     FINGER_NAVIGATION,
     IGNORED
 }
+
+enum class CanvasInteractionMode {
+    DRAW,
+    RECTANGLE_ERASE,
+    VECTOR_EDIT
+}
+
+data class CanvasToolOverlay(
+    val mode: CanvasInteractionMode = CanvasInteractionMode.DRAW,
+    val selectionBounds: BoundingBox? = null,
+    val selectedVector: Stroke? = null,
+    val previewStroke: Stroke? = null
+)
 
 enum class RouterMotionAction {
     ACTION_DOWN,
@@ -80,6 +97,7 @@ interface MotionRouterCallbacks {
     fun onStrokesErased(eraseRecord: EraseOperationRecord)
     fun onViewportUpdated(viewport: ViewportTransform)
     fun onHoverPreview(role: ResolvedPointerRole, logicalX: Float, logicalY: Float)
+    fun onToolOverlayChanged(overlay: CanvasToolOverlay) {}
 }
 
 object ToolClassifier {
@@ -121,8 +139,28 @@ class MotionEventRouter(
     var viewport: ViewportTransform = ViewportTransform()
         private set
 
+    private var canvasWidth = 0f
+    private var canvasHeight = 0f
+    private var mirrorBounds: MirrorNavigationBounds? = null
+    private var mirrorFitScale = 1f
+
+    val mirrorZoomFactor: Float
+        get() = if (mirrorBounds == null) 1f else (viewport.scale / mirrorFitScale.coerceAtLeast(0.001f)).coerceAtLeast(0.01f)
+
+    val mirrorNavigationBounds: MirrorNavigationBounds?
+        get() = mirrorBounds
+
+    data class MirrorNavigationBounds(val left: Float, val top: Float, val right: Float, val bottom: Float) {
+        val width: Float get() = (right - left).coerceAtLeast(1f)
+        val height: Float get() = (bottom - top).coerceAtLeast(1f)
+    }
+
     var activeUiTool: ActiveUiTool = ActiveUiTool.PEN
     var activeShapeTool: ShapeToolKind = ShapeToolKind.NONE
+    var interactionMode: CanvasInteractionMode = CanvasInteractionMode.DRAW
+        private set
+    var currentToolOverlay: CanvasToolOverlay = CanvasToolOverlay()
+        private set
     var polygonSides: Int = 5
     var penColor: String = "#F8FAFC"
     var penBaseWidth: Float = 3.5f
@@ -137,6 +175,15 @@ class MotionEventRouter(
     private var provisionalSeq: Int = 0
     private var strokeDownTimeMs: Long = 0L
     private var shapeStartLogical: Pair<Float, Float>? = null
+    private var toolPointerId: Int? = null
+    private var rectangleStart: Pair<Float, Float>? = null
+    private var rectangleCurrent: Pair<Float, Float>? = null
+    private var selectedVector: Stroke? = null
+    private var vectorOriginal: Stroke? = null
+    private var vectorPreview: Stroke? = null
+    private var vectorDragStart: Pair<Float, Float>? = null
+    private var vectorResizeAnchor: Pair<Float, Float>? = null
+    private var vectorResizeCorner: Pair<Float, Float>? = null
     private var lastStylusHoverTimeMs: Long = -10_000L
 
     // Estado de gestos do dedo (Pan e Pinch Zoom)
@@ -149,6 +196,8 @@ class MotionEventRouter(
     fun attachPageEngine(newEngine: PageDocumentEngine) {
         cancelAllActiveInteractions()
         pageEngine = newEngine
+        selectedVector = null
+        publishToolOverlay()
         eraserSession = WholeStrokeEraserSession(pageEngine.spatialIndex, eraserSession.eraserRadius)
     }
 
@@ -156,9 +205,75 @@ class MotionEventRouter(
         eraserSession.eraserRadius = radius
     }
 
+    fun setInteractionMode(mode: CanvasInteractionMode) {
+        if (interactionMode == mode) return
+        interactionMode = mode
+        toolPointerId = null
+        rectangleStart = null
+        rectangleCurrent = null
+        vectorOriginal = null
+        vectorPreview = null
+        vectorDragStart = null
+        vectorResizeAnchor = null
+        vectorResizeCorner = null
+        if (mode != CanvasInteractionMode.VECTOR_EDIT) selectedVector = null
+        publishToolOverlay()
+    }
+
     fun updateViewport(newViewport: ViewportTransform) {
-        viewport = newViewport
+        viewport = constrainMirrorViewport(newViewport)
         callbacks.onViewportUpdated(viewport)
+    }
+
+    fun setCanvasSize(width: Float, height: Float) {
+        canvasWidth = width.coerceAtLeast(0f)
+        canvasHeight = height.coerceAtLeast(0f)
+        if (mirrorBounds != null) updateViewport(viewport)
+    }
+
+    fun setMirrorNavigationBounds(bounds: MirrorNavigationBounds?, fitToBounds: Boolean = false) {
+        mirrorBounds = bounds
+        if (bounds != null) {
+            mirrorFitScale = min(canvasWidth / bounds.width, canvasHeight / bounds.height)
+                .takeIf { it.isFinite() && it > 0f } ?: viewport.scale
+            if (fitToBounds && canvasWidth > 0f && canvasHeight > 0f) {
+                val fitScale = mirrorFitScale
+                updateViewport(viewport.copy(scale = fitScale, panX = -bounds.left * fitScale, panY = -bounds.top * fitScale))
+            } else {
+                updateViewport(viewport)
+            }
+        }
+    }
+
+    private fun constrainMirrorViewport(candidate: ViewportTransform): ViewportTransform {
+        val bounds = mirrorBounds ?: return candidate
+        if (canvasWidth <= 0f || canvasHeight <= 0f) return candidate
+        val fitScale = min(canvasWidth / bounds.width, canvasHeight / bounds.height).coerceAtLeast(0.001f)
+        mirrorFitScale = fitScale
+        // O monitor inteiro continua visível, com zoom out limitado a 150% do enquadramento inicial.
+        val minScale = (fitScale / 1.5f).coerceAtLeast(0.001f)
+        val scale = candidate.scale.coerceIn(minScale, fitScale * 128f)
+        val visibleWidth = canvasWidth / scale
+        val visibleHeight = canvasHeight / scale
+        val left = if (visibleWidth >= bounds.width) bounds.left + (bounds.width - visibleWidth) / 2f
+            else ( -candidate.panX / scale).coerceIn(bounds.left, bounds.right - visibleWidth)
+        val top = if (visibleHeight >= bounds.height) bounds.top + (bounds.height - visibleHeight) / 2f
+            else ( -candidate.panY / scale).coerceIn(bounds.top, bounds.bottom - visibleHeight)
+        return candidate.copy(scale = scale, panX = -left * scale, panY = -top * scale)
+    }
+
+    private fun isInsideMirrorBounds(x: Float, y: Float): Boolean {
+        val bounds = mirrorBounds ?: return true
+        return x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom
+    }
+
+    private fun screenToLogicalForInput(screenX: Float, screenY: Float): Pair<Float, Float> {
+        val logical = viewport.screenToLogical(screenX, screenY)
+        val bounds = mirrorBounds ?: return logical
+        return Pair(
+            logical.first.coerceIn(bounds.left, bounds.right),
+            logical.second.coerceIn(bounds.top, bounds.bottom)
+        )
     }
 
     fun getProvisionalStroke(): Stroke? = provisionalStroke
@@ -178,10 +293,15 @@ class MotionEventRouter(
             it.toolKind == NativeToolKind.STYLUS || it.toolKind == NativeToolKind.ERASER
         }
 
+        if (interactionMode != CanvasInteractionMode.DRAW && stylusPointer != null) {
+            handleSelectionTool(event, stylusPointer)
+            return
+        }
+
         if (event.action == RouterMotionAction.ACTION_HOVER_MOVE && stylusPointer != null) {
             lastStylusHoverTimeMs = event.eventTimeMs
             val role = ToolClassifier.classify(stylusPointer, activeUiTool)
-            val (lx, ly) = viewport.screenToLogical(stylusPointer.screenX, stylusPointer.screenY)
+            val (lx, ly) = screenToLogicalForInput(stylusPointer.screenX, stylusPointer.screenY)
             callbacks.onHoverPreview(role, lx, ly)
             if (preferences.palmRejection && activeFingerPositions.isNotEmpty()) {
                 resetFingerState()
@@ -205,7 +325,252 @@ class MotionEventRouter(
         }
 
         // 4. Processar navegação com dedo (Scroll / Zoom por pinça)
+        if (interactionMode != CanvasInteractionMode.DRAW) {
+            val finger = event.pointers.firstOrNull { it.toolKind == NativeToolKind.FINGER }
+            if (finger != null) {
+                handleSelectionTool(event, finger)
+                return
+            }
+        }
         handleFingerNavigation(event)
+    }
+
+    private fun handleSelectionTool(event: RoutedMotionEvent, pointer: PointerInputSample) {
+        val activeId = toolPointerId
+        val sample = if (activeId == null) pointer else event.pointers.firstOrNull { it.pointerId == activeId } ?: pointer
+        val (x, y) = screenToLogicalForInput(sample.screenX, sample.screenY)
+        when (event.action) {
+            RouterMotionAction.ACTION_DOWN, RouterMotionAction.ACTION_POINTER_DOWN -> {
+                if (toolPointerId != null) return
+                toolPointerId = sample.pointerId
+                if (interactionMode == CanvasInteractionMode.RECTANGLE_ERASE) {
+                    rectangleStart = Pair(x, y)
+                    rectangleCurrent = Pair(x, y)
+                } else {
+                    beginVectorEdit(x, y)
+                }
+                publishToolOverlay()
+            }
+            RouterMotionAction.ACTION_MOVE -> {
+                if (toolPointerId == null) return
+                if (interactionMode == CanvasInteractionMode.RECTANGLE_ERASE) {
+                    rectangleCurrent = Pair(x, y)
+                } else {
+                    updateVectorEdit(x, y)
+                }
+                publishToolOverlay()
+            }
+            RouterMotionAction.ACTION_UP, RouterMotionAction.ACTION_POINTER_UP -> {
+                val releasedId = if (event.action == RouterMotionAction.ACTION_POINTER_UP) event.actionPointerId ?: sample.pointerId else sample.pointerId
+                if (toolPointerId != sample.pointerId || toolPointerId != releasedId) return
+                if (interactionMode == CanvasInteractionMode.RECTANGLE_ERASE) {
+                    eraseRectangleSelection(event.eventTimeMs)
+                } else {
+                    commitVectorEdit(event.eventTimeMs)
+                }
+                clearToolGesture()
+                publishToolOverlay()
+            }
+            RouterMotionAction.ACTION_CANCEL -> {
+                clearToolGesture()
+                publishToolOverlay()
+            }
+            else -> Unit
+        }
+    }
+
+    private fun clearToolGesture() {
+        toolPointerId = null
+        rectangleStart = null
+        rectangleCurrent = null
+        vectorOriginal = null
+        vectorPreview = null
+        vectorDragStart = null
+        vectorResizeAnchor = null
+        vectorResizeCorner = null
+    }
+
+    private fun beginVectorEdit(x: Float, y: Float) {
+        val current = selectedVector
+        val bounds = current?.let(StrokeGeometryMath::computeBoundingBox)
+        val handleRadius = 22f / viewport.scale.coerceAtLeast(0.001f)
+        val corners = bounds?.let {
+            listOf(
+                Triple(Pair(it.minX, it.minY), Pair(it.maxX, it.maxY), Pair(it.minX, it.minY)),
+                Triple(Pair(it.maxX, it.minY), Pair(it.minX, it.maxY), Pair(it.maxX, it.minY)),
+                Triple(Pair(it.minX, it.maxY), Pair(it.maxX, it.minY), Pair(it.minX, it.maxY)),
+                Triple(Pair(it.maxX, it.maxY), Pair(it.minX, it.minY), Pair(it.maxX, it.maxY))
+            )
+        }
+        val resize = corners?.firstOrNull { (corner, _, _) -> kotlin.math.hypot(x - corner.first, y - corner.second) <= handleRadius }
+        if (current != null && resize != null) {
+            vectorOriginal = current
+            vectorResizeCorner = resize.first
+            vectorResizeAnchor = resize.second
+            return
+        }
+
+        val hit = findStrokeAt(x, y)
+        selectedVector = hit
+        vectorOriginal = hit
+        vectorDragStart = if (hit != null) Pair(x, y) else null
+    }
+
+    private fun findStrokeAt(x: Float, y: Float): Stroke? {
+        val hitRadius = 20f / viewport.scale.coerceAtLeast(0.001f)
+        return pageEngine.getStrokes().asReversed().firstOrNull { stroke ->
+            val points = stroke.points
+            if (points.isEmpty()) return@firstOrNull false
+            val radius = hitRadius + stroke.baseWidth
+            val bbox = pageEngine.spatialIndex.getBoundingBox(stroke.id)
+            if (bbox != null) {
+                if (x < bbox.minX - hitRadius || x > bbox.maxX + hitRadius ||
+                    y < bbox.minY - hitRadius || y > bbox.maxY + hitRadius
+                ) {
+                    return@firstOrNull false
+                }
+            }
+            if (points.size == 1) {
+                kotlin.math.hypot(x - points[0].x, y - points[0].y) <= radius
+            } else {
+                (0 until points.lastIndex).any { index ->
+                    val a = points[index]
+                    val b = points[index + 1]
+                    StrokeGeometryMath.distancePointToSegment(x, y, a.x, a.y, b.x, b.y) <= radius
+                }
+            }
+        }
+    }
+
+    private fun updateVectorEdit(x: Float, y: Float) {
+        val original = vectorOriginal ?: return
+        val anchor = vectorResizeAnchor
+        val corner = vectorResizeCorner
+        vectorPreview = if (anchor != null && corner != null) {
+            val dx = corner.first - anchor.first
+            val dy = corner.second - anchor.second
+            val safeDx = if (kotlin.math.abs(dx) < 0.01f) if (dx < 0f) -0.01f else 0.01f else dx
+            val safeDy = if (kotlin.math.abs(dy) < 0.01f) if (dy < 0f) -0.01f else 0.01f else dy
+            val sx = ((x - anchor.first) / safeDx).coerceIn(0.05f, 20f)
+            val sy = ((y - anchor.second) / safeDy).coerceIn(0.05f, 20f)
+            original.copy(points = original.points.map { point ->
+                point.copy(x = anchor.first + (point.x - anchor.first) * sx, y = anchor.second + (point.y - anchor.second) * sy)
+            }, baseWidth = original.baseWidth * sqrt(sx * sy))
+        } else {
+            val start = vectorDragStart ?: return
+            var moveX = x - start.first
+            var moveY = y - start.second
+            mirrorBounds?.let { bounds ->
+                val box = StrokeGeometryMath.computeBoundingBox(original)
+                val minX = bounds.left - box.minX
+                val maxX = bounds.right - box.maxX
+                val minY = bounds.top - box.minY
+                val maxY = bounds.bottom - box.maxY
+                moveX = if (minX <= maxX) moveX.coerceIn(minX, maxX) else 0f
+                moveY = if (minY <= maxY) moveY.coerceIn(minY, maxY) else 0f
+            }
+            original.copy(points = original.points.map { point -> point.copy(x = point.x + moveX, y = point.y + moveY) })
+        }
+    }
+
+    private fun commitVectorEdit(timestamp: Long) {
+        val original = vectorOriginal ?: return
+        val updated = vectorPreview ?: return
+        if (updated.points == original.points) return
+        val eraseId = "op_vector_remove_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val removed = pageEngine.applyEraseStrokes(eraseId, listOf(original.id), listOf(original))
+        if (removed.isNotEmpty()) {
+            callbacks.onStrokesErased(
+                EraseOperationRecord(eraseId, pageEngine.notebookId, pageEngine.pageId, listOf(original.id), removed, timestamp)
+            )
+        }
+        val moved = updated.copy(id = "stk_${UUID.randomUUID().toString().replace("-", "").take(12)}", createdAt = timestamp)
+        val addId = "op_vector_add_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        callbacks.onProvisionalStrokeBegin(moved, addId)
+        callbacks.onProvisionalStrokePoints(moved.id, 1, moved.points)
+        pageEngine.applyAddStroke(addId, moved)
+        callbacks.onStrokeCommitted(moved, addId)
+        selectedVector = moved
+    }
+
+    private fun eraseRectangleSelection(timestamp: Long) {
+        val start = rectangleStart ?: return
+        val end = rectangleCurrent ?: return
+        val bounds = BoundingBox(
+            minOf(start.first, end.first), minOf(start.second, end.second),
+            maxOf(start.first, end.first), maxOf(start.second, end.second)
+        )
+        if (bounds.maxX - bounds.minX < 2f || bounds.maxY - bounds.minY < 2f) return
+        val candidates = pageEngine.spatialIndex.queryViewport(
+            bounds.minX - 25f,
+            bounds.minY - 25f,
+            bounds.maxX + 25f,
+            bounds.maxY + 25f
+        )
+        emitEraseOperationIfAny(candidates.filter { strokeIntersectsRectangle(it, bounds) }, timestamp)
+    }
+
+    private fun strokeIntersectsRectangle(stroke: Stroke, bounds: BoundingBox): Boolean {
+        val points = stroke.points
+        if (points.isEmpty()) return false
+        val tolerance = stroke.baseWidth * 0.75f
+        val expanded = BoundingBox(
+            bounds.minX - tolerance, bounds.minY - tolerance,
+            bounds.maxX + tolerance, bounds.maxY + tolerance
+        )
+        val sBox = pageEngine.spatialIndex.getBoundingBox(stroke.id)
+        if (sBox != null) {
+            if (sBox.maxX < expanded.minX || sBox.minX > expanded.maxX ||
+                sBox.maxY < expanded.minY || sBox.minY > expanded.maxY
+            ) {
+                return false
+            }
+            if (sBox.minX >= expanded.minX && sBox.maxX <= expanded.maxX &&
+                sBox.minY >= expanded.minY && sBox.maxY <= expanded.maxY
+            ) {
+                return true
+            }
+        }
+        if (points.any { it.x in expanded.minX..expanded.maxX && it.y in expanded.minY..expanded.maxY }) return true
+        for (i in 0 until points.lastIndex) {
+            val a = points[i]
+            val b = points[i + 1]
+            var tMin = 0f
+            var tMax = 1f
+            val dx = b.x - a.x
+            val dy = b.y - a.y
+            val p = floatArrayOf(-dx, dx, -dy, dy)
+            val q = floatArrayOf(a.x - expanded.minX, expanded.maxX - a.x, a.y - expanded.minY, expanded.maxY - a.y)
+            var intersects = true
+            for (j in 0..3) {
+                if (kotlin.math.abs(p[j]) < 0.00001f) {
+                    if (q[j] < 0f) intersects = false
+                } else {
+                    val ratio = q[j] / p[j]
+                    if (p[j] < 0f) tMin = maxOf(tMin, ratio) else tMax = minOf(tMax, ratio)
+                    if (tMin > tMax) intersects = false
+                }
+            }
+            if (intersects) return true
+        }
+        return false
+    }
+
+    private fun publishToolOverlay() {
+        val bounds = if (interactionMode == CanvasInteractionMode.RECTANGLE_ERASE) {
+            val start = rectangleStart
+            val end = rectangleCurrent
+            if (start != null && end != null) {
+                BoundingBox(minOf(start.first, end.first), minOf(start.second, end.second), maxOf(start.first, end.first), maxOf(start.second, end.second))
+            } else null
+        } else (vectorPreview ?: selectedVector)?.let(StrokeGeometryMath::computeBoundingBox)
+        currentToolOverlay = CanvasToolOverlay(
+            mode = interactionMode,
+            selectionBounds = bounds,
+            selectedVector = if (interactionMode == CanvasInteractionMode.VECTOR_EDIT) selectedVector else null,
+            previewStroke = vectorPreview
+        )
+        callbacks.onToolOverlayChanged(currentToolOverlay)
     }
 
     private fun handleStylusInput(event: RoutedMotionEvent, pointer: PointerInputSample) {
@@ -224,6 +589,13 @@ class MotionEventRouter(
                 strokeDownTimeMs = if (event.downTimeMs > 0) event.downTimeMs else event.eventTimeMs
 
                 if (currentRole == ResolvedPointerRole.STYLUS_PEN) {
+                    val rawStart = viewport.screenToLogical(pointer.screenX, pointer.screenY)
+                    if (!isInsideMirrorBounds(rawStart.first, rawStart.second)) {
+                        provisionalStroke = null
+                        provisionalOperationId = null
+                        shapeStartLogical = null
+                        return
+                    }
                     val startPt = toLogicalPoint(
                         pointer.screenX,
                         pointer.screenY,
@@ -251,7 +623,7 @@ class MotionEventRouter(
                     callbacks.onProvisionalStrokeBegin(stroke, opId)
                 } else {
                     // Botão lateral da S Pen pressionado -> Borracha por traço inteiro imediata
-                    val (lx, ly) = viewport.screenToLogical(pointer.screenX, pointer.screenY)
+                    val (lx, ly) = screenToLogicalForInput(pointer.screenX, pointer.screenY)
                     val erased = eraserSession.beginPass(lx, ly)
                     emitEraseOperationIfAny(erased, event.eventTimeMs)
                 }
@@ -271,7 +643,7 @@ class MotionEventRouter(
                         callbacks.onProvisionalStrokeCancelled(cancelledStroke.id, cancelledOpId)
                     }
                     activeStylusRole = ResolvedPointerRole.STYLUS_ERASER
-                    val (lx, ly) = viewport.screenToLogical(pointer.screenX, pointer.screenY)
+                    val (lx, ly) = screenToLogicalForInput(pointer.screenX, pointer.screenY)
                     val erased = eraserSession.beginPass(lx, ly)
                     emitEraseOperationIfAny(erased, event.eventTimeMs)
                     return
@@ -294,7 +666,7 @@ class MotionEventRouter(
                     val currentProvisional = provisionalStroke ?: return
                     val shapeOrigin = shapeStartLogical
                     if (activeShapeTool != ShapeToolKind.NONE && shapeOrigin != null) {
-                        val (endLx, endLy) = viewport.screenToLogical(pointer.screenX, pointer.screenY)
+                        val (endLx, endLy) = screenToLogicalForInput(pointer.screenX, pointer.screenY)
                         val elapsed = (event.eventTimeMs - strokeDownTimeMs).coerceAtLeast(1L)
                         val shapePoints = ShapeGeometryGenerator.generateShapePoints(
                             shape = activeShapeTool,
@@ -330,7 +702,7 @@ class MotionEventRouter(
                 } else if (activeStylusRole == ResolvedPointerRole.STYLUS_ERASER) {
                     val removedInMove = ArrayList<Stroke>()
                     for (sample in samples) {
-                        val (lx, ly) = viewport.screenToLogical(sample.screenX, sample.screenY)
+                        val (lx, ly) = screenToLogicalForInput(sample.screenX, sample.screenY)
                         val erased = eraserSession.stepTo(lx, ly)
                         if (erased.isNotEmpty()) {
                             removedInMove.addAll(erased)
@@ -351,7 +723,7 @@ class MotionEventRouter(
                     shapeStartLogical = null
                     if (currentProvisional != null && opId != null) {
                         val finalPoints = if (activeShapeTool != ShapeToolKind.NONE && shapeOrigin != null) {
-                            val (endLx, endLy) = viewport.screenToLogical(pointer.screenX, pointer.screenY)
+                            val (endLx, endLy) = screenToLogicalForInput(pointer.screenX, pointer.screenY)
                             val elapsed = (event.eventTimeMs - strokeDownTimeMs).coerceAtLeast(1L)
                             ShapeGeometryGenerator.generateShapePoints(
                                 shape = activeShapeTool,
@@ -372,20 +744,21 @@ class MotionEventRouter(
                                 event.eventTimeMs
                             )
                             val lastPt = currentProvisional.points.lastOrNull()
-                            if (lastPt == null ||
+                            val rawPoints = if (lastPt == null ||
                                 hypot(lastPt.x - endPt.x, lastPt.y - endPt.y) > 0.01f
                             ) {
                                 currentProvisional.points + endPt
                             } else {
                                 currentProvisional.points
                             }
+                            StrokeGeometryMath.simplifyStrokePoints(rawPoints)
                         }
                         val committed = currentProvisional.copy(points = finalPoints)
                         pageEngine.applyAddStroke(opId, committed)
                         callbacks.onStrokeCommitted(committed, opId)
                     }
                 } else if (activeStylusRole == ResolvedPointerRole.STYLUS_ERASER) {
-                    val (lx, ly) = viewport.screenToLogical(pointer.screenX, pointer.screenY)
+                    val (lx, ly) = screenToLogicalForInput(pointer.screenX, pointer.screenY)
                     val erased = eraserSession.stepTo(lx, ly)
                     emitEraseOperationIfAny(erased, event.eventTimeMs)
                     eraserSession.endPass()
@@ -442,14 +815,13 @@ class MotionEventRouter(
                             currentCenter.first - prevCenter.first,
                             currentCenter.second - prevCenter.second
                         )
-                        viewport = viewport.applyPinchZoom(
+                        updateViewport(viewport.applyPinchZoom(
                             scaleFactor = scaleFactor,
                             focalScreenX = currentCenter.first,
                             focalScreenY = currentCenter.second,
                             panDeltaX = panDx,
                             panDeltaY = panDy
-                        )
-                        callbacks.onViewportUpdated(viewport)
+                        ))
                     }
 
                     lastPinchDistance = currentDist
@@ -481,11 +853,10 @@ class MotionEventRouter(
 
                 val (dx, dy) = filterPanDelta(rawDx, rawDy)
                 if (dx != 0f || dy != 0f) {
-                    viewport = viewport.copy(
+                    updateViewport(viewport.copy(
                         panX = viewport.panX + dx,
                         panY = viewport.panY + dy
-                    )
-                    callbacks.onViewportUpdated(viewport)
+                    ))
                 }
             }
 
@@ -533,7 +904,7 @@ class MotionEventRouter(
         orientation: Float?,
         eventTimeMs: Long
     ): StrokePoint {
-        val (lx, ly) = viewport.screenToLogical(screenX, screenY)
+        val (lx, ly) = screenToLogicalForInput(screenX, screenY)
         val clampedPressure = pressure.coerceIn(0.01f, 1.0f)
         return StrokePoint(
             x = (lx * 1000f).roundToInt() / 1000f,
@@ -571,6 +942,8 @@ class MotionEventRouter(
             callbacks.onProvisionalStrokeCancelled(cancelledStroke.id, cancelledOpId)
         }
         eraserSession.endPass()
+        clearToolGesture()
+        publishToolOverlay()
         activeStylusPointerId = null
         activeStylusRole = null
         resetFingerState()

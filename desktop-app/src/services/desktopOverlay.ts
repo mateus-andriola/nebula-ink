@@ -23,15 +23,26 @@ let opening = false;
 let known = false;
 let suppressed = false;
 let selectedMonitor: DesktopMonitorTarget | null = null;
+let appliedMonitorId: string | null = null;
 
 export async function setDesktopOverlayMonitor(monitor: DesktopMonitorTarget): Promise<void> {
+  const monitorChanged = selectedMonitor?.id !== monitor.id;
   selectedMonitor = monitor;
   if (!isTauri()) return;
 
   const overlay = await WebviewWindow.getByLabel(OVERLAY_LABEL);
-  if (!overlay) return;
+  if (!overlay) {
+    if (desired && !suppressed) {
+      await synchronizeDesktopOverlay(true);
+    }
+    return;
+  }
 
-  await overlay.setFullscreen(false);
+  if (!monitorChanged && appliedMonitorId === monitor.id) {
+    return;
+  }
+
+  appliedMonitorId = monitor.id;
   await overlay.setPosition(new LogicalPosition(monitor.x, monitor.y));
   await overlay.setSize(new LogicalSize(monitor.width, monitor.height));
 }
@@ -43,12 +54,19 @@ export async function synchronizeDesktopOverlay(active: boolean): Promise<void> 
   if (!active) {
     suppressed = false;
     const existing = await WebviewWindow.getByLabel(OVERLAY_LABEL);
-    known = false;
     opening = false;
-    if (existing) await existing.close();
+    if (existing) {
+      known = true;
+      await existing.hide();
+    } else {
+      known = false;
+    }
     return;
   }
-  if (suppressed || known || opening) return;
+  if (suppressed || opening) return;
+
+  const monitor = selectedMonitor;
+  if (!monitor) return;
 
   opening = true;
   const existing = await WebviewWindow.getByLabel(OVERLAY_LABEL);
@@ -59,20 +77,27 @@ export async function synchronizeDesktopOverlay(active: boolean): Promise<void> 
   if (existing) {
     known = true;
     opening = false;
-    await existing.show();
+    if (appliedMonitorId !== monitor.id) {
+      appliedMonitorId = monitor.id;
+      await existing.setPosition(new LogicalPosition(monitor.x, monitor.y));
+      await existing.setSize(new LogicalSize(monitor.width, monitor.height));
+    }
+    const isVis = await existing.isVisible().catch(() => false);
+    if (!isVis) {
+      await invoke('set_reflection_click_through', { enabled: true }).catch(() => {});
+      await existing.show();
+    }
     return;
   }
 
-  const monitor = selectedMonitor;
+  appliedMonitorId = monitor.id;
   const created = new WebviewWindow(OVERLAY_LABEL, {
     url: 'index.html?reflection=1',
     title: 'NebulaInk — Escrita sobre o monitor',
-    ...(monitor ? {
-      x: monitor.x,
-      y: monitor.y,
-      width: monitor.width,
-      height: monitor.height,
-    } : { fullscreen: true }),
+    x: monitor.x,
+    y: monitor.y,
+    width: monitor.width,
+    height: monitor.height,
     resizable: false,
     decorations: false,
     transparent: true,

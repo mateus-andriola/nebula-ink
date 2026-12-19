@@ -45,6 +45,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,6 +65,8 @@ import com.digitalnotebook.spen.engine.PageDocumentEngine
 import com.digitalnotebook.spen.input.MotionEventRouter
 import com.digitalnotebook.spen.input.MotionRouterCallbacks
 import com.digitalnotebook.spen.input.ResolvedPointerRole
+import com.digitalnotebook.spen.input.CanvasInteractionMode
+import com.digitalnotebook.spen.input.CanvasToolOverlay
 import com.digitalnotebook.spen.model.ActiveUiTool
 import com.digitalnotebook.spen.model.ConnectionStatus
 import com.digitalnotebook.spen.model.DEFAULT_PAGE_HEIGHT
@@ -78,6 +82,7 @@ import com.digitalnotebook.spen.model.StrokePoint
 import com.digitalnotebook.spen.model.ViewportTransform
 import com.digitalnotebook.spen.sync.SyncWebSocketClient
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import java.util.UUID
 import kotlin.math.roundToInt
 
@@ -118,6 +123,7 @@ fun NotebookScreen(
     )
     val connectionStatus by syncClient.connectionStatus.collectAsState()
     val serverSync by syncClient.serverSyncState.collectAsState()
+    val displayBounds by syncClient.displayBounds.collectAsState()
     val pendingOpsCount by pendingDao.observePendingCount().collectAsState(initial = 0)
 
     // Lista gerenciável de Cadernos e Páginas (suporta criar, alternar e remover/excluir)
@@ -149,15 +155,21 @@ fun NotebookScreen(
 
     var strokesState by remember { mutableStateOf(currentEngine.getStrokes()) }
     var viewportState by remember { mutableStateOf(ViewportTransform(scale = 1.08f, panX = 0f, panY = 0f)) }
+    var viewportBeforeMirror by remember { mutableStateOf<ViewportTransform?>(null) }
+    var mirrorNavigationBoundsState by remember {
+        mutableStateOf<MotionEventRouter.MirrorNavigationBounds?>(null)
+    }
     var activeTool by remember { mutableStateOf(ActiveUiTool.PEN) }
     var activeShapeTool by remember { mutableStateOf(ShapeToolKind.NONE) }
+    var canvasInteractionMode by remember { mutableStateOf(CanvasInteractionMode.DRAW) }
     var polygonSides by remember { mutableIntStateOf(5) }
     var showShapesToolbar by remember { mutableStateOf(false) }
     var showTopBars by remember { mutableStateOf(true) }
     var selectedColor by remember { mutableStateOf(PRESET_COLORS.first()) }
-    var penWidth by remember { mutableFloatStateOf(3.5f) }
+    var penWidth by remember { mutableFloatStateOf(1.75f) }
     var eraserRadius by remember { mutableFloatStateOf(14.0f) }
     var showScrollbars by remember { mutableStateOf(true) }
+    var mirrorEnabled by remember { mutableStateOf(false) }
 
     var showNotebooksModal by remember { mutableStateOf(false) }
     var showSettingsModal by remember { mutableStateOf(false) }
@@ -269,6 +281,10 @@ fun NotebookScreen(
                 ) {
                     canvasViewRef?.setHoverPreview(role, logicalX, logicalY, eraserRadius)
                 }
+
+                override fun onToolOverlayChanged(overlay: CanvasToolOverlay) {
+                    canvasViewRef?.setToolOverlay(overlay)
+                }
             }
         )
     }
@@ -277,14 +293,56 @@ fun NotebookScreen(
         motionRouter.updateViewport(viewportState)
     }
 
+    LaunchedEffect(mirrorEnabled, displayBounds, activePage.width, activePage.height) {
+        if (!mirrorEnabled) {
+            motionRouter.setMirrorNavigationBounds(null)
+            mirrorNavigationBoundsState = null
+            canvasViewRef?.setMirrorMonitorBounds(null)
+            viewportBeforeMirror?.let(motionRouter::updateViewport)
+            viewportBeforeMirror = null
+        } else {
+            val monitor = displayBounds ?: return@LaunchedEffect
+            val fitToBounds = viewportBeforeMirror == null
+            if (fitToBounds) viewportBeforeMirror = viewportState
+            val coverScale = maxOf(monitor.width / activePage.width, monitor.height / activePage.height)
+            val offsetX = (monitor.width - activePage.width * coverScale) / 2f
+            val offsetY = (monitor.height - activePage.height * coverScale) / 2f
+            val monitorBounds = MotionEventRouter.MirrorNavigationBounds(
+                left = -offsetX / coverScale,
+                top = -offsetY / coverScale,
+                right = (monitor.width - offsetX) / coverScale,
+                bottom = (monitor.height - offsetY) / coverScale
+            )
+            mirrorNavigationBoundsState = monitorBounds
+            motionRouter.setMirrorNavigationBounds(monitorBounds, fitToBounds = fitToBounds)
+            canvasViewRef?.setMirrorMonitorBounds(monitorBounds)
+        }
+    }
+
+    LaunchedEffect(mirrorEnabled, activePageId, connectionStatus) {
+        snapshotFlow { viewportState }.collectLatest { currentViewport ->
+            delay(20L)
+            val viewWidth = (canvasViewRef?.width ?: 1).toFloat()
+            val viewHeight = (canvasViewRef?.height ?: 1).toFloat()
+            syncClient.sendViewportUpdate(
+                pageId = activePageId,
+                active = mirrorEnabled,
+                viewport = currentViewport,
+                viewWidth = viewWidth,
+                viewHeight = viewHeight
+            )
+        }
+    }
+
     // Atualiza preferências em tempo real sem exigir reinicialização
     LaunchedEffect(inputPrefs) {
         motionRouter.preferences = inputPrefs
     }
 
-    LaunchedEffect(activeTool, activeShapeTool, polygonSides, selectedColor, penWidth, eraserRadius) {
+    LaunchedEffect(activeTool, activeShapeTool, canvasInteractionMode, polygonSides, selectedColor, penWidth, eraserRadius) {
         motionRouter.activeUiTool = activeTool
         motionRouter.activeShapeTool = activeShapeTool
+        motionRouter.setInteractionMode(canvasInteractionMode)
         motionRouter.polygonSides = polygonSides
         motionRouter.penColor = selectedColor
         motionRouter.penBaseWidth = penWidth
@@ -452,6 +510,13 @@ fun NotebookScreen(
                         )
 
                         CompactTopBarButton(
+                            text = if (mirrorEnabled) "▣ PC ON" else "▣ PC",
+                            enabled = connectionStatus == ConnectionStatus.CONNECTED_SYNCED ||
+                                connectionStatus == ConnectionStatus.CONNECTED_SYNCING,
+                            onClick = { mirrorEnabled = !mirrorEnabled }
+                        )
+
+                        CompactTopBarButton(
                             text = "⚙",
                             enabled = true,
                             onClick = { showSettingsModal = true }
@@ -483,8 +548,9 @@ fun NotebookScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     FilterChip(
-                        selected = activeTool == ActiveUiTool.PEN && activeShapeTool == ShapeToolKind.NONE,
+                        selected = canvasInteractionMode == CanvasInteractionMode.DRAW && activeTool == ActiveUiTool.PEN && activeShapeTool == ShapeToolKind.NONE,
                         onClick = {
+                            canvasInteractionMode = CanvasInteractionMode.DRAW
                             activeTool = ActiveUiTool.PEN
                             activeShapeTool = ShapeToolKind.NONE
                         },
@@ -493,7 +559,10 @@ fun NotebookScreen(
                     )
                     FilterChip(
                         selected = activeTool == ActiveUiTool.ERASER,
-                        onClick = { activeTool = ActiveUiTool.ERASER },
+                        onClick = {
+                            canvasInteractionMode = CanvasInteractionMode.DRAW
+                            activeTool = ActiveUiTool.ERASER
+                        },
                         label = { Text("Borracha", fontSize = 12.sp, maxLines = 1) },
                         modifier = Modifier.height(32.dp)
                     )
@@ -530,6 +599,7 @@ fun NotebookScreen(
                                     )
                                     .clickable {
                                         selectedColor = hex
+                                        canvasInteractionMode = CanvasInteractionMode.DRAW
                                         activeTool = ActiveUiTool.PEN
                                     }
                             )
@@ -546,7 +616,7 @@ fun NotebookScreen(
                             Slider(
                                 value = penWidth,
                                 onValueChange = { penWidth = it },
-                                valueRange = 1.5f..18.0f
+                                valueRange = 0.75f..9.0f
                             )
                         } else {
                             Text("R:${eraserRadius.roundToInt()}", fontSize = 11.sp, maxLines = 1)
@@ -576,13 +646,18 @@ fun NotebookScreen(
                         setCommittedStrokes(strokesState)
                         setViewportTransform(viewportState)
                         setGridConfiguration(gridSettings)
+                        setMirrorBoardMode(mirrorEnabled)
+                        setMirrorMonitorBounds(mirrorNavigationBoundsState)
+                        setToolOverlay(motionRouter.currentToolOverlay)
                         canvasViewRef = this
                     }
                 },
                 update = { view ->
                     view.setPageDimensions(activePage.width, activePage.height)
                     view.setGridConfiguration(gridSettings)
-                    view.setViewportTransform(viewportState)
+                    view.setMirrorBoardMode(mirrorEnabled)
+                    view.setMirrorMonitorBounds(mirrorNavigationBoundsState)
+                    view.setToolOverlay(motionRouter.currentToolOverlay)
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -631,7 +706,11 @@ fun NotebookScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = if (activeShapeTool != ShapeToolKind.NONE) activeShapeTool.icon else "⬡",
+                                text = when (canvasInteractionMode) {
+                                    CanvasInteractionMode.RECTANGLE_ERASE -> "▱"
+                                    CanvasInteractionMode.VECTOR_EDIT -> "↗"
+                                    CanvasInteractionMode.DRAW -> if (activeShapeTool != ShapeToolKind.NONE) activeShapeTool.icon else "⬡"
+                                },
                             color = Color.White,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold
@@ -669,7 +748,7 @@ fun NotebookScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Formas",
+                                text = "Ferramentas",
                                 color = Color(0xFFF8FAFC),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
@@ -690,8 +769,42 @@ fun NotebookScreen(
                             }
                         }
 
+                        listOf(
+                            CanvasInteractionMode.RECTANGLE_ERASE to "▱  Apagar seleção",
+                            CanvasInteractionMode.VECTOR_EDIT to "↗  Vetores"
+                        ).forEach { (mode, label) ->
+                            val isSelected = canvasInteractionMode == mode
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isSelected) Color(0xFF2563EB) else Color(0xFF1E293B))
+                                    .border(1.dp, if (isSelected) Color(0xFF60A5FA) else Color(0xFF334155), RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        canvasInteractionMode = mode
+                                        activeTool = ActiveUiTool.PEN
+                                        activeShapeTool = ShapeToolKind.NONE
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 8.dp)
+                            ) {
+                                Text(label, color = Color(0xFFF8FAFC), fontSize = 10.sp, maxLines = 1)
+                            }
+                        }
+                        if (canvasInteractionMode != CanvasInteractionMode.DRAW) {
+                            Text(
+                                text = if (canvasInteractionMode == CanvasInteractionMode.RECTANGLE_ERASE) {
+                                    "Arraste para apagar os traços que cruzam a área."
+                                } else {
+                                    "Toque em um vetor; arraste para mover ou use as alças para redimensionar."
+                                },
+                                color = Color(0xFFCBD5E1),
+                                fontSize = 10.sp
+                            )
+                        }
+
+                        Text("Criar vetor", color = Color(0xFF94A3B8), fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                         ShapeToolKind.entries.forEach { shapeKind ->
-                            val isSelected = activeTool == ActiveUiTool.PEN && activeShapeTool == shapeKind
+                            val isSelected = canvasInteractionMode == CanvasInteractionMode.DRAW && activeTool == ActiveUiTool.PEN && activeShapeTool == shapeKind
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -705,6 +818,7 @@ fun NotebookScreen(
                                         shape = RoundedCornerShape(8.dp)
                                     )
                                     .clickable {
+                                        canvasInteractionMode = CanvasInteractionMode.DRAW
                                         activeTool = ActiveUiTool.PEN
                                         activeShapeTool = shapeKind
                                     }
@@ -776,8 +890,8 @@ fun NotebookScreen(
                 }
             }
 
-            // Indicadores visuais discretos nas bordas (sem interceptar eventos de toque/S Pen nas bordas)
-            if (showScrollbars) {
+            // Indicadores visuais discretos nas bordas (lidos apenas na fase de Layout via offset lambda, zero recomposição)
+            if (showScrollbars && !mirrorEnabled) {
                 // Indicador Vertical (Borda Direita)
                 Box(
                     modifier = Modifier
@@ -785,11 +899,14 @@ fun NotebookScreen(
                         .fillMaxHeight()
                         .width(4.dp)
                 ) {
-                    val progressY = (-viewportState.panY / (activePage.height * viewportState.scale))
-                        .coerceIn(0f, 0.85f)
                     Box(
                         modifier = Modifier
-                            .offset { IntOffset(0, (progressY * 400).roundToInt()) }
+                            .offset {
+                                val vp = viewportState
+                                val progressY = (-vp.panY / (activePage.height * vp.scale))
+                                    .coerceIn(0f, 0.85f)
+                                IntOffset(0, (progressY * 400).roundToInt())
+                            }
                             .width(4.dp)
                             .height(48.dp)
                             .clip(RoundedCornerShape(2.dp))
@@ -804,11 +921,14 @@ fun NotebookScreen(
                         .fillMaxWidth()
                         .height(4.dp)
                 ) {
-                    val progressX = (-viewportState.panX / (activePage.width * viewportState.scale))
-                        .coerceIn(0f, 0.85f)
                     Box(
                         modifier = Modifier
-                            .offset { IntOffset((progressX * 300).roundToInt(), 0) }
+                            .offset {
+                                val vp = viewportState
+                                val progressX = (-vp.panX / (activePage.width * vp.scale))
+                                    .coerceIn(0f, 0.85f)
+                                IntOffset((progressX * 300).roundToInt(), 0)
+                            }
                             .height(4.dp)
                             .width(48.dp)
                             .clip(RoundedCornerShape(2.dp))

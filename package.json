@@ -8,6 +8,10 @@
     "desktop-app"
   ],
   "scripts": {
+    "start": "npm.cmd --prefix desktop-app run start",
+    "start:server": "npm.cmd --prefix desktop-app run start:server",
+    "start:desktop": "npm.cmd --prefix desktop-app run start:desktop",
+    "stop": "npm.cmd --prefix desktop-app run stop",
     "dev": "npm.cmd --prefix desktop-app run dev",
     "build": "npm.cmd --prefix desktop-app run build",
     "test": "npm.cmd --prefix desktop-app test"
